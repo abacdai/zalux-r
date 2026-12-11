@@ -39,11 +39,17 @@ pub struct ThreadInteractionStat {
 #[derive(Clone)]
 pub struct Db {
     pub conn: Arc<Mutex<rusqlite::Connection>>,
-    /// Kết nối chỉ đọc (WAL MVCC) tách riêng khỏi writer để UI đọc song song 0ms wait.
+    /// Kết nối chỉ đọc (WAL MVCC) dành riêng cho đường đọc UI trực tiếp (history/conversations).
     read_conn: Arc<Mutex<Option<rusqlite::Connection>>>,
+    /// Kết nối chỉ đọc WAL tách biệt (4 MiB cache) cho tác vụ nền (storage_summary,
+    /// unresolved_sender_ids, backfill_cached_sender_names) để không bao giờ chặn UI đọc hội thoại.
+    bg_read_conn: Arc<Mutex<Option<rusqlite::Connection>>>,
     /// Kết nối WAL chỉ đọc dành riêng cho tìm kiếm (cô lập hoàn toàn khỏi `read_conn`
     /// để tìm kiếm không bao giờ chặn lịch sử chat, thông báo hay tin ẩn).
     search_conn: Arc<Mutex<Option<rusqlite::Connection>>>,
+    /// Tập tay cầm `sqlite3_interrupt` (lock-free, Send+Sync) của mọi kết nối đang mở
+    /// để ngắt tức thì các truy vấn dài khi đăng xuất, đổi tài khoản hoặc xoá DB.
+    interrupt_handles: Arc<Mutex<Vec<rusqlite::InterruptHandle>>>,
     /// Bộ đếm thế hệ tìm kiếm: truy vấn cũ đang chờ lock sẽ tự huỷ tức thì khi có từ khoá mới.
     search_gen: Arc<std::sync::atomic::AtomicU64>,
     /// Đường dẫn DB hiện đang mở (`None` khi đang dùng DB trống trong RAM).
@@ -611,6 +617,7 @@ fn open_connection_at_with_timeout(
     let _ = conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
+         PRAGMA wal_autocheckpoint = 1000;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -24000;
          PRAGMA mmap_size = 0;
@@ -980,7 +987,21 @@ fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
             )
             .map(|v| v == "1")
             .unwrap_or(false);
-        if msg_count <= 2000 || !maint_done {
+        if msg_count == 0 {
+            // DB mới khởi tạo đã có sẵn lược đồ + partial index v2 và nén `propertyExt` ngay khi ghi:
+            // đánh dấu sẵn `db_maint_done_v1` & `db_opt_v2` để không kích hoạt quét toàn bảng/VACUUM thừa
+            // ở lần mở lại ứng dụng sau khi đồng bộ hàng trăm nghìn tin nhắn.
+            let _ = conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('db_maint_done_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('db_opt_v2', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            );
+        } else if msg_count <= 2000 || !maint_done {
             cleanup_duplicate_messages(conn);
             cleanup_recalled_notices(conn);
             cleanup_delete_notices(conn);
@@ -1107,7 +1128,7 @@ fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
             .query_row("SELECT COUNT(*) FROM sqlite_stat1", [], |r| r.get(0))
             .unwrap_or(0);
         if msg_count > 0 && (!analyzed_done || stat1_rows == 0) {
-            let _ = conn.execute_batch("ANALYZE;");
+            let _ = conn.execute_batch("PRAGMA analysis_limit = 1000; ANALYZE;");
             let _ = conn.execute(
                 "INSERT INTO settings (key, value) VALUES ('analyzed_v1', '1')
                  ON CONFLICT(key) DO UPDATE SET value = '1'",
@@ -1518,10 +1539,11 @@ impl Db {
         }
     }
 
-    /// Chạy `ANALYZE` + `PRAGMA optimize` rồi khôi phục FTS5 nền sau khi đồng bộ kết thúc/huỷ.
+    /// Chạy `ANALYZE` (lấy mẫu tối đa 1.000 dòng/index trong < 30ms) + `PRAGMA optimize`
+    /// rồi khôi phục FTS5 nền sau khi đồng bộ kết thúc.
     pub fn resume_fts5_after_bulk_sync(&self) {
         if let Ok(conn) = self.lock() {
-            let _ = conn.execute_batch("ANALYZE; PRAGMA optimize;");
+            let _ = conn.execute_batch("PRAGMA analysis_limit = 1000; ANALYZE; PRAGMA optimize;");
             let _ = conn.execute(
                 "INSERT INTO settings (key, value) VALUES ('analyzed_v1', '1')
                  ON CONFLICT(key) DO UPDATE SET value = '1'",
@@ -1584,8 +1606,22 @@ impl Db {
         rows: &[SyncMsgRow],
         conv: Option<&SyncConvUpdate>,
     ) -> u64 {
+        self.save_sync_partition_batch_cancellable(thread_id, rows, conv, None)
+    }
+
+    /// Lưu 1 partition đồng bộ theo các sub-chunk 500 dòng, hỗ trợ ngắt tức thì qua `cancel` (`< 3ms`).
+    pub fn save_sync_partition_batch_cancellable(
+        &self,
+        thread_id: &str,
+        rows: &[SyncMsgRow],
+        conv: Option<&SyncConvUpdate>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> u64 {
+        let is_cancelled = || {
+            cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+        };
         let tid = thread_id.trim();
-        if tid.is_empty() || tid == "0" || rows.is_empty() {
+        if tid.is_empty() || tid == "0" || rows.is_empty() || is_cancelled() {
             return 0;
         }
 
@@ -1680,6 +1716,9 @@ impl Db {
         let mut thread_had_prior_rows: Option<bool> = None;
 
         for (chunk_idx, chunk) in rows.chunks(SUB_CHUNK).enumerate() {
+            if is_cancelled() {
+                break;
+            }
             let is_last = chunk_idx + 1 == total_chunks;
             let Ok(mut conn) = self.lock() else {
                 break;
@@ -2175,11 +2214,15 @@ impl Db {
         let fts_ready = load_fts_ready_from_conn(&conn);
         let partial_idx_ready = load_partial_idx_ready_from_conn(&conn);
         let rc = open_read_connection_at(&path, db_key_hex, 12000);
+        let bg_rc = open_read_connection_at(&path, db_key_hex, 4000);
         let sc = open_read_connection_at(&path, db_key_hex, 8000);
+        let handles = collect_interrupt_handles(&conn, rc.as_ref(), bg_rc.as_ref(), sc.as_ref());
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(rc)),
+            bg_read_conn: Arc::new(Mutex::new(bg_rc)),
             search_conn: Arc::new(Mutex::new(sc)),
+            interrupt_handles: Arc::new(Mutex::new(handles)),
             search_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             current_path: Arc::new(Mutex::new(Some(path))),
             owner_uid: Arc::new(Mutex::new(None)),
@@ -2198,6 +2241,44 @@ impl Db {
         let clean_uid = uid.trim();
         let path = prepare_account_db_path(data_dir, clean_uid)?;
         let db_key = crate::vault::current_db_key_hex(clean_uid);
+        if db_key.is_none() && !crate::vault::allow_unencrypted_storage() {
+            // Không có OS Keyring và chưa cho phép lưu plaintext: nếu đã có DB mã hoá trên đĩa thì
+            // báo lỗi rõ ràng; nếu chưa có DB thì giữ toàn bộ phiên trong RAM (`open_in_memory`).
+            let existed_nonempty =
+                std::fs::metadata(&path).map(|m| m.len() >= 16).unwrap_or(false);
+            if existed_nonempty && !is_plaintext_sqlite_file(&path) {
+                return Err(
+                    "CSDL đã được mã hoá SQLCipher nhưng OS Keyring chưa sẵn sàng — hãy bật OS Keyring rồi thử lại."
+                        .to_string(),
+                );
+            }
+            let conn = rusqlite::Connection::open_in_memory()
+                .map_err(|e| format!("tạo DB trong RAM: {e}"))?;
+            conn.set_prepared_statement_cache_capacity(64);
+            init_schema(&conn)?;
+            let _ = conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('account_uid', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![clean_uid],
+            );
+            let handles = collect_interrupt_handles(&conn, None, None, None);
+            return Ok(Self {
+                conn: Arc::new(Mutex::new(conn)),
+                read_conn: Arc::new(Mutex::new(None)),
+                bg_read_conn: Arc::new(Mutex::new(None)),
+                search_conn: Arc::new(Mutex::new(None)),
+                interrupt_handles: Arc::new(Mutex::new(handles)),
+                search_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                current_path: Arc::new(Mutex::new(None)),
+                owner_uid: Arc::new(Mutex::new(Some(clean_uid.to_string()))),
+                db_gen: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                deleted_ids: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                trashed_or_hidden_ids: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                fts_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                partial_idx_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                fts_backfilling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
+        }
         let conn = open_connection_at(&path, db_key.as_deref())?;
         let _ = conn.execute(
             "INSERT INTO settings (key, value) VALUES ('account_uid', ?1)
@@ -2209,11 +2290,15 @@ impl Db {
         let fts_ready = load_fts_ready_from_conn(&conn);
         let partial_idx_ready = load_partial_idx_ready_from_conn(&conn);
         let rc = open_read_connection_at(&path, db_key.as_deref(), 12000);
+        let bg_rc = open_read_connection_at(&path, db_key.as_deref(), 4000);
         let sc = open_read_connection_at(&path, db_key.as_deref(), 8000);
+        let handles = collect_interrupt_handles(&conn, rc.as_ref(), bg_rc.as_ref(), sc.as_ref());
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(rc)),
+            bg_read_conn: Arc::new(Mutex::new(bg_rc)),
             search_conn: Arc::new(Mutex::new(sc)),
+            interrupt_handles: Arc::new(Mutex::new(handles)),
             search_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             current_path: Arc::new(Mutex::new(Some(path))),
             owner_uid: Arc::new(Mutex::new(Some(clean_uid.to_string()))),
@@ -2226,6 +2311,16 @@ impl Db {
         })
     }
 
+    /// Gọi `sqlite3_interrupt()` không khoá lên toàn bộ kết nối SQLite đang mở để ngắt ngay
+    /// mọi truy vấn/ANALYZE/FTS5 dài khi người dùng đăng xuất, đổi tài khoản hoặc xoá DB.
+    pub fn interrupt_all(&self) {
+        if let Ok(handles) = self.interrupt_handles.lock() {
+            for h in handles.iter() {
+                h.interrupt();
+            }
+        }
+    }
+
     /// Chuyển kết nối SQLite đang giữ sang DB riêng của tài khoản `uid` (nguyên tử).
     /// Bỏ qua ngay nếu đường dẫn đích trùng với DB đang mở; đóng kết nối cũ trước khi
     /// di dời/mở DB mới để tránh đỉnh 4 kết nối song song hoặc rename file đang mở.
@@ -2235,11 +2330,35 @@ impl Db {
             .ok_or_else(|| format!("uid tài khoản không hợp lệ: {uid}"))?;
         let target = acct_dir.join("zalo-lite.db");
 
+        // Kiểm tra nhanh trùng path trước khi ngắt truy vấn.
+        if let Ok(pg) = self.current_path.lock() {
+            if pg.as_deref() == Some(target.as_path()) && target.exists() {
+                if let Ok(mut og) = self.owner_uid.lock() {
+                    if og.as_deref() != Some(clean_uid) {
+                        *og = Some(clean_uid.to_string());
+                        self.db_gen
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        self.db_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.search_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.interrupt_all();
+
         let mut guard = self.lock()?;
         let mut rg = self
             .read_conn
             .lock()
             .map_err(|e| format!("db read lock: {e}"))?;
+        let mut bg = self
+            .bg_read_conn
+            .lock()
+            .map_err(|e| format!("db bg read lock: {e}"))?;
         let mut sg = self
             .search_conn
             .lock()
@@ -2253,8 +2372,6 @@ impl Db {
             if let Ok(mut og) = self.owner_uid.lock() {
                 if og.as_deref() != Some(clean_uid) {
                     *og = Some(clean_uid.to_string());
-                    self.db_gen
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 }
             }
             return Ok(());
@@ -2262,6 +2379,7 @@ impl Db {
 
         // Đóng toàn bộ handle SQLite cũ trước khi di dời bundle legacy / mở DB mới.
         *rg = None;
+        *bg = None;
         *sg = None;
         let tmp_mem = rusqlite::Connection::open_in_memory()
             .map_err(|e| format!("tạo DB tạm: {e}"))?;
@@ -2272,10 +2390,9 @@ impl Db {
         if let Ok(mut og) = self.owner_uid.lock() {
             *og = None;
         }
-        self.db_gen
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.search_gen
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Ok(mut ih) = self.interrupt_handles.lock() {
+            *ih = vec![guard.get_interrupt_handle()];
+        }
 
         let path = match prepare_account_db_path(data_dir, clean_uid) {
             Ok(p) => p,
@@ -2285,6 +2402,37 @@ impl Db {
             }
         };
         let db_key = crate::vault::current_db_key_hex(clean_uid);
+        if db_key.is_none() && !crate::vault::allow_unencrypted_storage() {
+            let existed_nonempty =
+                std::fs::metadata(&path).map(|m| m.len() >= 16).unwrap_or(false);
+            if existed_nonempty && !is_plaintext_sqlite_file(&path) {
+                let _ = init_schema(&guard);
+                return Err(
+                    "CSDL đã được mã hoá SQLCipher nhưng OS Keyring chưa sẵn sàng — hãy bật OS Keyring rồi thử lại."
+                        .to_string(),
+                );
+            }
+            let _ = init_schema(&guard);
+            let _ = guard.execute(
+                "INSERT INTO settings (key, value) VALUES ('account_uid', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![clean_uid],
+            );
+            if let Ok(mut og) = self.owner_uid.lock() {
+                *og = Some(clean_uid.to_string());
+            }
+            if let Ok(mut dg) = self.deleted_ids.lock() {
+                dg.clear();
+            }
+            if let Ok(mut tg) = self.trashed_or_hidden_ids.lock() {
+                tg.clear();
+            }
+            self.fts_ready
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.partial_idx_ready
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Ok(());
+        }
         let new_conn = match open_connection_at(&path, db_key.as_deref()) {
             Ok(c) => c,
             Err(e) => {
@@ -2302,11 +2450,18 @@ impl Db {
         let fts_ready = load_fts_ready_from_conn(&new_conn);
         let partial_idx_ready = load_partial_idx_ready_from_conn(&new_conn);
         let new_rc = open_read_connection_at(&path, db_key.as_deref(), 12000);
+        let new_bg = open_read_connection_at(&path, db_key.as_deref(), 4000);
         let new_sc = open_read_connection_at(&path, db_key.as_deref(), 8000);
+        let new_handles =
+            collect_interrupt_handles(&new_conn, new_rc.as_ref(), new_bg.as_ref(), new_sc.as_ref());
         *guard = new_conn;
         *rg = new_rc;
+        *bg = new_bg;
         *sg = new_sc;
         *pg = Some(path);
+        if let Ok(mut ih) = self.interrupt_handles.lock() {
+            *ih = new_handles;
+        }
         if let Ok(mut og) = self.owner_uid.lock() {
             *og = Some(clean_uid.to_string());
         }
@@ -2322,6 +2477,7 @@ impl Db {
             .store(partial_idx_ready, std::sync::atomic::Ordering::Release);
         drop(guard);
         drop(rg);
+        drop(bg);
         drop(sg);
         drop(pg);
         if !fts_ready || !partial_idx_ready {
@@ -2330,21 +2486,36 @@ impl Db {
         Ok(())
     }
 
-    /// Chuyển sang DB trống trong RAM khi đăng xuất — đảm bảo 0% dữ liệu tài khoản cũ còn đọc được.
+    /// Chuyển sang DB trống trong RAM khi đăng xuất — gọi `interrupt_all()` trước để
+    /// ngắt mọi truy vấn dài trong vài ms và đóng sạch 100% file handle trên Windows NTFS.
     pub fn switch_to_empty(&self) -> Result<(), String> {
+        self.db_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.search_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.interrupt_all();
+
         let new_conn = rusqlite::Connection::open_in_memory()
             .map_err(|e| format!("tạo DB trống: {e}"))?;
         new_conn.set_prepared_statement_cache_capacity(64);
         init_schema(&new_conn)?;
-        {
-            let mut guard = self.lock()?;
-            *guard = new_conn;
-        }
+        let new_handle = new_conn.get_interrupt_handle();
         if let Ok(mut rg) = self.read_conn.lock() {
             *rg = None;
         }
+        if let Ok(mut bg) = self.bg_read_conn.lock() {
+            *bg = None;
+        }
         if let Ok(mut sg) = self.search_conn.lock() {
             *sg = None;
+        }
+        {
+            let mut guard = self.lock()?;
+            let old = std::mem::replace(&mut *guard, new_conn);
+            drop(old);
+        }
+        if let Ok(mut ih) = self.interrupt_handles.lock() {
+            *ih = vec![new_handle];
         }
         if let Ok(mut pg) = self.current_path.lock() {
             *pg = None;
@@ -2352,10 +2523,6 @@ impl Db {
         if let Ok(mut og) = self.owner_uid.lock() {
             *og = None;
         }
-        self.db_gen
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.search_gen
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Ok(mut dg) = self.deleted_ids.lock() {
             dg.clear();
         }
@@ -2510,13 +2677,15 @@ impl Db {
                     }
                 }
 
-                // Pha 2: nạp FTS5 v2 `(text, thread_id)` theo lô 12.000 dòng (resumable, 0 overlap với trigger).
+                // Pha 2: nạp FTS5 v2 `(text, thread_id)` theo lô 4.000 dòng (resumable, nghỉ 40ms,
+                // checkpoint WAL định kỳ mỗi 10 lô để tệp `-wal` không phình hàng trăm MB trên Windows NTFS).
                 if db.fts_ready.load(Ordering::Acquire) {
                     db.fts_backfilling.store(false, Ordering::Release);
                     return;
                 }
                 let t0 = std::time::Instant::now();
-                const BATCH: i64 = 12_000;
+                const BATCH: i64 = 4_000;
+                let mut steps: u32 = 0;
                 loop {
                     let cur_path = db.current_path.lock().ok().and_then(|g| g.clone());
                     if cur_path != start_path || db.current_db_gen() != start_gen {
@@ -2525,6 +2694,9 @@ impl Db {
                     }
                     match db.run_fts5_backfill_step(BATCH) {
                         Ok(true) => {
+                            if let Ok(conn) = db.lock() {
+                                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                            }
                             eprintln!(
                                 "[db] FTS5 v2 index sẵn sàng ({}ms)",
                                 t0.elapsed().as_millis()
@@ -2532,7 +2704,13 @@ impl Db {
                             break;
                         }
                         Ok(false) => {
-                            std::thread::sleep(std::time::Duration::from_millis(15));
+                            steps = steps.saturating_add(1);
+                            if steps % 10 == 0 {
+                                if let Ok(conn) = db.conn.try_lock() {
+                                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                                }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(40));
                         }
                         Err(_) => break,
                     }
@@ -2542,18 +2720,23 @@ impl Db {
             .ok();
     }
 
-    /// Giải phóng bộ nhớ cache/tạm SQLite trên cả kết nối ghi và các kết nối đọc WAL,
+    /// Giải phóng bộ nhớ cache/tạm SQLite trên các kết nối đang rảnh (dùng `try_lock`, 0ms chờ khoá),
     /// đồng thời trả trang trống C-heap (`libsqlite3`) về kernel qua `malloc_trim(0)` trên Linux GNU.
     pub fn shrink_memory(&self) {
-        if let Ok(conn) = self.conn.lock() {
+        if let Ok(conn) = self.conn.try_lock() {
             let _ = conn.execute_batch("PRAGMA shrink_memory;");
         }
-        if let Ok(rg) = self.read_conn.lock() {
+        if let Ok(rg) = self.read_conn.try_lock() {
             if let Some(rc) = rg.as_ref() {
                 let _ = rc.execute_batch("PRAGMA shrink_memory;");
             }
         }
-        if let Ok(sg) = self.search_conn.lock() {
+        if let Ok(bg) = self.bg_read_conn.try_lock() {
+            if let Some(bc) = bg.as_ref() {
+                let _ = bc.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
+        if let Ok(sg) = self.search_conn.try_lock() {
             if let Some(sc) = sg.as_ref() {
                 let _ = sc.execute_batch("PRAGMA shrink_memory;");
             }
@@ -2567,7 +2750,7 @@ impl Db {
         }
     }
 
-    /// Thực thi truy vấn chỉ đọc trên kết nối WAL read-only riêng (không bao giờ chờ luồng ghi).
+    /// Thực thi truy vấn chỉ đọc UI trên kết nối WAL read-only riêng (`read_conn`).
     /// Fallback về writer connection cho DB trong RAM (`switch_to_empty`).
     pub fn with_read<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> T) -> Result<T, String> {
         if let Ok(rg) = self.read_conn.lock() {
@@ -2577,6 +2760,17 @@ impl Db {
         }
         let guard = self.lock()?;
         Ok(f(&guard))
+    }
+
+    /// Thực thi truy vấn chỉ đọc nền (`storage_summary`, `unresolved_sender_ids`, `list_local_files`,
+    /// `backfill_cached_sender_names`) trên kết nối WAL `bg_read_conn` tách biệt hoàn toàn với UI `read_conn`.
+    pub fn with_bg_read<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> T) -> Result<T, String> {
+        if let Ok(bg) = self.bg_read_conn.lock() {
+            if let Some(bc) = bg.as_ref() {
+                return Ok(f(bc));
+            }
+        }
+        self.with_read(f)
     }
 
     /// Thực thi truy vấn tìm kiếm trên kết nối WAL tách biệt hoàn toàn với `read_conn`.
@@ -3867,7 +4061,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
         )??;
 
         if !repaired_reactions.is_empty() {
-            if let Ok(mut wconn) = self.lock() {
+            // Dùng `try_lock()` không chờ: đường đọc `history()` tuyệt đối không bị treo theo khoá ghi
+            // khi sync/FTS5 đang bận (dữ liệu trả ra trong `out` đã có sẵn `reactions_val` chính xác).
+            if let Ok(mut wconn) = self.conn.try_lock() {
                 if let Ok(tx) =
                     wconn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 {
@@ -5277,10 +5473,53 @@ fn merge_call_content(old: &str, new: &str) -> String {
         .unwrap_or_default()
     }
 
-    /// Tìm các `messages.sender` / `messages.sender_uid` chưa có tên thật (globalId 32 ký tự hoặc uid số thuần)
-    /// để giải mã tên thành viên nhóm ngoài danh bạ (chạy trên `read_conn`).
-    pub fn unresolved_sender_ids(&self, thread_id: Option<&str>, limit: usize) -> Vec<String> {
+    /// Gộp cả preview lẫn sender_meta tin cuối theo lô trong ĐÚNG 1 lượt truy vấn SQLite
+    /// (1 lần `all_deleted_msg_ids_by_thread` + 1 câu `LIMIT 25` mỗi hội thoại thay vì 2 lượt).
+    pub fn latest_preview_and_sender_batch(
+        &self,
+        thread_ids: &[String],
+        names: &std::collections::HashMap<String, String>,
+    ) -> (
+        std::collections::HashMap<String, (String, String, i64, String, String)>,
+        std::collections::HashMap<String, (bool, String)>,
+    ) {
+        if thread_ids.is_empty() {
+            return (
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+            );
+        }
+        let ram_deleted = self
+            .deleted_ids
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         self.with_read(|conn| {
+            let db_deleted_by_tid = all_deleted_msg_ids_by_thread(conn);
+            let mut previews = std::collections::HashMap::with_capacity(thread_ids.len());
+            let mut senders = std::collections::HashMap::with_capacity(thread_ids.len());
+            for tid in thread_ids {
+                if let Some((preview, meta)) = latest_preview_and_sender_from_conn_with_deleted(
+                    conn,
+                    tid,
+                    names,
+                    &ram_deleted,
+                    db_deleted_by_tid.get(tid),
+                ) {
+                    previews.insert(tid.clone(), preview);
+                    senders.insert(tid.clone(), meta);
+                }
+            }
+            (previews, senders)
+        })
+        .unwrap_or_default()
+    }
+
+    /// Tìm các `messages.sender` / `messages.sender_uid` chưa có tên thật (globalId 32 ký tự hoặc uid số thuần)
+    /// để giải mã tên thành viên nhóm ngoài danh bạ (chạy trên `bg_read_conn` tách biệt với UI).
+    pub fn unresolved_sender_ids(&self, thread_id: Option<&str>, limit: usize) -> Vec<String> {
+        self.with_bg_read(|conn| {
             let names = user_names_from_conn(conn);
             let mut out = Vec::new();
             let mut push_if_unresolved = |s: String| -> bool {
@@ -5316,11 +5555,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     }
                 }
             } else if let Ok(mut st) = conn.prepare_cached(
-                "SELECT DISTINCT CASE WHEN sender IS NOT NULL AND sender != '' THEN sender ELSE sender_uid END
-                 FROM messages
-                 WHERE direction = 'them'
-                   AND ((sender IS NOT NULL AND sender != '') OR sender_uid != '')
-                 ORDER BY ts DESC LIMIT 800",
+                "SELECT DISTINCT cand FROM (
+                     SELECT CASE WHEN sender IS NOT NULL AND sender != '' THEN sender ELSE sender_uid END AS cand
+                     FROM messages
+                     WHERE direction = 'them'
+                       AND ((sender IS NOT NULL AND sender != '') OR sender_uid != '')
+                     ORDER BY ts DESC, id DESC LIMIT 4000
+                 )",
             ) {
                 if let Ok(iter) = st.query_map([], |r| r.get::<_, String>(0)) {
                     for s in iter.flatten() {
@@ -5402,7 +5643,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
     /// `idx_messages_sender_uid` để KHÔNG BAO GIỜ quét full 740k dòng dưới khóa ghi khi không có gì cần đổi (`[HIGH-01]`).
     pub fn backfill_cached_sender_names(&self) -> usize {
         let pending: Vec<(String, String)> = self
-            .with_read(|conn| {
+            .with_bg_read(|conn| {
                 let Ok(mut st) = conn.prepare_cached(
                     "SELECT u.uid, u.name
                      FROM user_names u
@@ -7157,9 +7398,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
         }
     }
 
-    /// Liệt kê toàn bộ tệp cục bộ của tài khoản hiện tại (phục vụ thống kê dung lượng, đọc qua `read_conn`).
+    /// Liệt kê toàn bộ tệp cục bộ của tài khoản hiện tại (phục vụ thống kê dung lượng, đọc qua `bg_read_conn`).
     pub fn list_local_files(&self) -> Vec<LocalFileRow> {
-        self.with_read(|conn| {
+        self.with_bg_read(|conn| {
             let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT file_key, thread_id, msg_id, kind, file_name, local_path, size_bytes, downloaded_at, last_accessed_at
                  FROM local_files ORDER BY downloaded_at DESC",
@@ -7249,48 +7490,55 @@ fn merge_call_content(old: &str, new: &str) -> String {
         out
     }
 
-    /// Tự động tối ưu dung lượng DB chạy âm thầm 1 lần duy nhất cho mỗi tài khoản (`db_opt_v2`):
-    /// 1. Nâng cấp `idx_messages_msgid_only` / `idx_messages_climid_only` (predicate `IS NOT NULL`)
-    ///    và `idx_messages_thread_type_ts` (partial bỏ `webchat`), xoá 2 index chồng chéo ~107MB.
-    /// 2. Lược bỏ chuỗi telemetry `propertyExt` vô nghĩa (`shouldParseLinkOrContact`, `sSrcType`,
-    ///    `emoji` đếm thống kê…) trên các tin nhắn cũ, GIỮ NGUYÊN 100% `mentions`, `decorInfo`,
-    ///    `quote`, `params`, và toàn bộ nội dung tin nhắn.
-    /// 3. Chạy `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` trả thẳng dung lượng thừa về ổ đĩa.
+    /// Tự động tối ưu dung lượng DB chạy âm thầm 1 lần duy nhất cho DB cũ nâng cấp lên `db_opt_v2`:
+    /// 1. Dọn các index legacy chồng chéo (không xoá/tạo lại index đã ở `partial_idx_v2`).
+    /// 2. Lược bỏ telemetry `propertyExt` vô nghĩa theo lô nhỏ `5.000` dòng, nhả khoá ghi giữa từng lô
+    ///    và kiểm tra `db_gen` để không bao giờ chặn UI hoặc đăng xuất.
+    /// 3. Chạy `PRAGMA wal_checkpoint(PASSIVE); PRAGMA analysis_limit = 1000; PRAGMA optimize;`
+    ///    (TUYỆT ĐỐI không chạy `VACUUM` độc quyền tự động lúc khởi động trên Windows NTFS).
     pub fn optimize_storage_if_needed(&self) -> Option<(u64, u64)> {
-        let already_done = self
-            .lock()
-            .ok()
-            .and_then(|conn| {
-                conn.query_row(
-                    "SELECT value FROM settings WHERE key = 'db_opt_v2'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok()
+        let start_gen = self.current_db_gen();
+        let (already_done, has_partial_v2, db_path_opt) = self
+            .with_bg_read(|conn| {
+                let done = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'db_opt_v2'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+                let pv2 = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'partial_idx_v2'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+                let p = conn
+                    .query_row("PRAGMA database_list", [], |r| r.get::<_, String>(2))
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                (done, pv2, p)
             })
-            .map(|v| v == "1")
-            .unwrap_or(false);
+            .unwrap_or((true, true, None));
         if already_done {
-            // Nếu WAL còn phình (> 16MB, vd sau lượt VACUUM trước đó) → checkpoint gọn tức thì về 0B.
-            if let Ok(conn) = self.lock() {
-                if let Ok(db_p) = conn.query_row("PRAGMA database_list", [], |r| r.get::<_, String>(2)) {
-                    let wal_sz = std::fs::metadata(format!("{db_p}-wal"))
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    if wal_sz > 16 * 1024 * 1024 {
-                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            // Nếu WAL còn phình (> 16MB) → checkpoint PASSIVE không chặn luồng đọc.
+            if let Some(ref bp) = db_path_opt {
+                let wal_sz = std::fs::metadata(format!("{}-wal", bp.display()))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if wal_sz > 16 * 1024 * 1024 {
+                    if let Ok(conn) = self.conn.try_lock() {
+                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
                     }
                 }
             }
             return None;
         }
 
-        let db_path_opt: Option<PathBuf> = self.lock().ok().and_then(|conn| {
-            conn.query_row("PRAGMA database_list", [], |r| r.get::<_, String>(2))
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        });
         let measure = |p: &Option<PathBuf>| -> u64 {
             let Some(bp) = p else {
                 return 0;
@@ -7303,40 +7551,54 @@ fn merge_call_content(old: &str, new: &str) -> String {
         };
         let before_bytes = measure(&db_path_opt);
 
-        let Ok(conn) = self.lock() else {
-            return None;
-        };
+        // 1. Dọn index legacy thừa (chỉ nâng cấp partial index khi chưa có `partial_idx_v2`).
+        {
+            let Ok(conn) = self.lock() else {
+                return None;
+            };
+            if self.current_db_gen() != start_gen {
+                return None;
+            }
+            let _ = conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_messages_thread;
+                 DROP INDEX IF EXISTS idx_messages_thread_msgid;
+                 DROP INDEX IF EXISTS idx_messages_thread_climid;",
+            );
+            if !has_partial_v2 {
+                let _ = conn.execute_batch(
+                    "DROP INDEX IF EXISTS idx_messages_msgid_only;
+                     DROP INDEX IF EXISTS idx_messages_climid_only;
+                     DROP INDEX IF EXISTS idx_messages_thread_type_ts;
+                     CREATE INDEX IF NOT EXISTS idx_messages_msgid_only ON messages(msg_id) WHERE msg_id IS NOT NULL;
+                     CREATE INDEX IF NOT EXISTS idx_messages_climid_only ON messages(cli_msg_id) WHERE cli_msg_id IS NOT NULL;
+                     CREATE INDEX IF NOT EXISTS idx_messages_thread_type_ts ON messages(thread_id, msg_type, ts DESC) WHERE msg_type IS NOT NULL;",
+                );
+            }
+        }
 
-        // 1. Dọn index thừa & nâng cấp partial index thật (giảm ~133MB index dư).
-        let _ = conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_messages_thread;
-             DROP INDEX IF EXISTS idx_messages_thread_msgid;
-             DROP INDEX IF EXISTS idx_messages_thread_climid;
-             DROP INDEX IF EXISTS idx_messages_msgid_only;
-             DROP INDEX IF EXISTS idx_messages_climid_only;
-             DROP INDEX IF EXISTS idx_messages_thread_type_ts;
-             CREATE INDEX IF NOT EXISTS idx_messages_msgid_only ON messages(msg_id) WHERE msg_id IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS idx_messages_climid_only ON messages(cli_msg_id) WHERE cli_msg_id IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS idx_messages_thread_type_ts ON messages(thread_id, msg_type, ts DESC) WHERE msg_type IS NOT NULL;",
-        );
-
-        // 2. Dọn telemetry `propertyExt` vô nghĩa theo lô 20.000 dòng để RAM luôn nhẹ.
+        // 2. Dọn telemetry `propertyExt` vô nghĩa theo lô 5.000 dòng, nhả khoá ghi giữa từng lô.
         let mut last_id: i64 = 0;
         loop {
-            let batch: Vec<(i64, String)> = conn
-                .prepare(
-                    "SELECT id, content FROM messages
-                     WHERE id > ?1
-                       AND content LIKE '%propertyExt%'
-                       AND content NOT LIKE '%mentions%'
-                       AND content NOT LIKE '%decorInfo%'
-                     ORDER BY id ASC LIMIT 20000",
-                )
-                .and_then(|mut s| {
-                    let it = s.query_map(rusqlite::params![last_id], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                    })?;
-                    Ok(it.flatten().collect())
+            if self.current_db_gen() != start_gen {
+                return None;
+            }
+            let batch: Vec<(i64, String)> = self
+                .with_bg_read(|conn| {
+                    conn.prepare(
+                        "SELECT id, content FROM messages
+                         WHERE id > ?1
+                           AND content LIKE '%propertyExt%'
+                           AND content NOT LIKE '%mentions%'
+                           AND content NOT LIKE '%decorInfo%'
+                         ORDER BY id ASC LIMIT 5000",
+                    )
+                    .and_then(|mut s| {
+                        let it = s.query_map(rusqlite::params![last_id], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        })?;
+                        Ok(it.flatten().collect())
+                    })
+                    .unwrap_or_default()
                 })
                 .unwrap_or_default();
             if batch.is_empty() {
@@ -7345,25 +7607,49 @@ fn merge_call_content(old: &str, new: &str) -> String {
             if let Some((lid, _)) = batch.last() {
                 last_id = *lid;
             }
-            let _ = conn.execute_batch("BEGIN IMMEDIATE");
-            if let Ok(mut upd) = conn.prepare_cached("UPDATE messages SET content = ?1 WHERE id = ?2") {
-                for (id, raw) in batch {
+            let updates: Vec<(i64, String)> = batch
+                .into_iter()
+                .filter_map(|(id, raw)| {
                     let compact = compact_message_content(&raw);
-                    if compact != raw {
-                        let _ = upd.execute(rusqlite::params![compact, id]);
-                    }
+                    (compact != raw).then_some((id, compact))
+                })
+                .collect();
+            if !updates.is_empty() {
+                let Ok(mut conn) = self.lock() else {
+                    return None;
+                };
+                if self.current_db_gen() != start_gen {
+                    return None;
                 }
+                if let Ok(tx) =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                {
+                    if let Ok(mut upd) =
+                        tx.prepare_cached("UPDATE messages SET content = ?1 WHERE id = ?2")
+                    {
+                        for (id, compact) in updates {
+                            let _ = upd.execute(rusqlite::params![compact, id]);
+                        }
+                    }
+                    let _ = tx.commit();
+                };
             }
-            let _ = conn.execute_batch("COMMIT");
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
 
-        // 3. Đánh dấu đã tối ưu xong, VACUUM rồi mới checkpoint WAL về 0 byte để trả gọn toàn bộ dung lượng!
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES ('db_opt_v2', '1')",
-            [],
-        );
-        let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
-        drop(conn);
+        // 3. Đánh dấu đã tối ưu xong, checkpoint PASSIVE nhẹ và cập nhật thống kê lấy mẫu (< 30ms).
+        if self.current_db_gen() != start_gen {
+            return None;
+        }
+        if let Ok(conn) = self.lock() {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('db_opt_v2', '1')",
+                [],
+            );
+            let _ = conn.execute_batch(
+                "PRAGMA wal_checkpoint(PASSIVE); PRAGMA analysis_limit = 1000; PRAGMA optimize;",
+            );
+        }
 
         let after_bytes = measure(&db_path_opt);
         Some((before_bytes, after_bytes))
@@ -7563,6 +7849,102 @@ fn latest_sender_meta_from_conn_with_deleted(
             }
         };
         return Some((mine, resolved));
+    }
+    None
+}
+
+fn collect_interrupt_handles(
+    conn: &rusqlite::Connection,
+    rc: Option<&rusqlite::Connection>,
+    bg: Option<&rusqlite::Connection>,
+    sc: Option<&rusqlite::Connection>,
+) -> Vec<rusqlite::InterruptHandle> {
+    let mut out = Vec::with_capacity(4);
+    out.push(conn.get_interrupt_handle());
+    if let Some(c) = rc {
+        out.push(c.get_interrupt_handle());
+    }
+    if let Some(c) = bg {
+        out.push(c.get_interrupt_handle());
+    }
+    if let Some(c) = sc {
+        out.push(c.get_interrupt_handle());
+    }
+    out
+}
+
+fn latest_preview_and_sender_from_conn_with_deleted(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    names: &std::collections::HashMap<String, String>,
+    ram_deleted: &std::collections::HashSet<String>,
+    db_deleted: Option<&std::collections::HashSet<String>>,
+) -> Option<((String, String, i64, String, String), (bool, String))> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT msg_type, text, ts, content, msg_id, cli_msg_id, direction, sender, COALESCE(sender_uid,'')
+             FROM messages
+             WHERE thread_id=?1 AND COALESCE(hidden,0)=0 AND COALESCE(trashed,0)=0
+             ORDER BY ts DESC, id DESC LIMIT 25",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(rusqlite::params![thread_id], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+            ))
+        })
+        .ok()?;
+    for row in rows.flatten() {
+        let (msg_type, mut text, ts, content, msg_id, cli_msg_id, direction, sender, sender_uid) =
+            row;
+        if msg_type == "chat.delete" {
+            continue;
+        }
+        if is_deleted(ram_deleted, &msg_id, &cli_msg_id)
+            || db_deleted.is_some_and(|d| is_deleted(d, &msg_id, &cli_msg_id))
+        {
+            continue;
+        }
+        if ts > 0 && !ram_deleted.is_empty() {
+            let ts_key = format!("ts:{}:{ts}", thread_id.trim());
+            if ram_deleted.contains(&ts_key) {
+                continue;
+            }
+        }
+        if should_decode_text(&msg_type, &content, &text) {
+            if let Some(decoded) = decode_action_text(&msg_type, &content, &text) {
+                if !decoded.trim().is_empty() {
+                    text = decoded;
+                }
+            }
+        }
+        let mine = direction == "me";
+        let resolved = if mine {
+            String::new()
+        } else {
+            let s = sender.trim();
+            let suid = sender_uid.trim();
+            let mapped = names
+                .get(s)
+                .or_else(|| if !suid.is_empty() { names.get(suid) } else { None })
+                .cloned()
+                .unwrap_or_else(|| s.to_string());
+            if crate::chat::looks_like_global_id(&mapped) {
+                String::new()
+            } else {
+                mapped
+            }
+        };
+        return Some(((msg_type, text, ts, direction, sender), (mine, resolved)));
     }
     None
 }
@@ -9784,9 +10166,11 @@ mod tests {
     fn optimize_storage_if_needed_runs_once_and_preserves_messages() {
         let dir = TempDir::new("db-opt-v2");
         let db = Db::open(&dir.0.join("z.db")).unwrap();
-        // Chèn trực tiếp 1 dòng có telemetry `propertyExt` cũ (bỏ qua cache_message) để test migration.
+        // Mô phỏng DB cũ nâng cấp (chưa có cờ `db_opt_v2`) và chèn trực tiếp 1 dòng có telemetry `propertyExt`.
         {
             let conn = db.lock().unwrap();
+            conn.execute("DELETE FROM settings WHERE key = 'db_opt_v2'", [])
+                .unwrap();
             conn.execute(
                 "INSERT INTO messages (thread_id, direction, sender, text, ts, msg_id, cli_msg_id, msg_type, content)
                  VALUES ('t1', 'in', 'A', 'hello', 1000, 'm1', 'c1', 'webchat', '{\"propertyExt\":{\"ext\":\"{\\\"shouldParseLinkOrContact\\\":1}\",\"type\":1}}')",
@@ -11071,5 +11455,158 @@ mod tests {
         let wms = db.get_sync_watermarks();
         assert_eq!(wms.get("oneone/A"), Some(&(50, 600, true)));
         assert_eq!(wms.get("group/B"), Some(&(200, 900, true)));
+    }
+
+    #[test]
+    fn fresh_db_sets_maint_and_opt_flags_so_optimize_is_noop() {
+        let dir = TempDir::new("fresh_db_flags");
+        let db = Db::open(&dir.0).expect("open");
+        assert_eq!(db.setting("db_maint_done_v1").as_deref(), Some("1"));
+        assert_eq!(db.setting("db_opt_v2").as_deref(), Some("1"));
+        // Không chạy lại `optimize_storage_if_needed` (không DROP/CREATE index hay VACUUM) trên DB mới.
+        assert!(db.optimize_storage_if_needed().is_none());
+    }
+
+    #[test]
+    fn bg_read_conn_does_not_block_ui_read_conn() {
+        let dir = TempDir::new("bg_read_isolation");
+        let db = Db::open(&dir.0).expect("open");
+        db.cache_message("t1", "them", "An", "xin chào", 1000, Some("m1"), None, "webchat", "");
+
+        let (tx_hold, rx_hold) = std::sync::mpsc::channel::<()>();
+        let (tx_rel, rx_rel) = std::sync::mpsc::channel::<()>();
+        let db_bg = db.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = db_bg.with_bg_read(|conn| {
+                let _ = tx_hold.send(());
+                let _ = rx_rel.recv_timeout(std::time::Duration::from_secs(3));
+                conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+            });
+        });
+        rx_hold
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("bg_read_conn acquired");
+
+        // Khi `bg_read_conn` đang bị giữ chặt, `with_read` (UI) vẫn phải hoàn tất tức thì (< 500ms).
+        let t0 = std::time::Instant::now();
+        let hist = db.history("t1", None, None, 10).expect("ui history");
+        assert_eq!(hist.len(), 1);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "UI read bị chặn bởi bg_read_conn: {:?}",
+            t0.elapsed()
+        );
+
+        let _ = tx_rel.send(());
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn unresolved_sender_ids_global_uses_bounded_subquery_and_dedupes() {
+        let dir = TempDir::new("unresolved_global_plan");
+        let db = Db::open(&dir.0).expect("open");
+        for i in 0..5 {
+            db.cache_message(
+                "g1",
+                "them",
+                "1234567890",
+                "msg",
+                1000 + i,
+                Some(&format!("m{i}")),
+                None,
+                "webchat",
+                "",
+            );
+        }
+        let ids = db.unresolved_sender_ids(None, 50);
+        assert_eq!(ids, vec!["1234567890".to_string()]);
+
+        let plan: String = db
+            .with_bg_read(|conn| {
+                let mut st = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN
+                         SELECT DISTINCT cand FROM (
+                             SELECT CASE WHEN sender IS NOT NULL AND sender != '' THEN sender ELSE sender_uid END AS cand
+                             FROM messages
+                             WHERE direction = 'them'
+                               AND ((sender IS NOT NULL AND sender != '') OR sender_uid != '')
+                             ORDER BY ts DESC, id DESC LIMIT 4000
+                         )",
+                    )
+                    .unwrap();
+                st.query_map([], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .unwrap();
+        assert!(
+            plan.contains("idx_messages_ts"),
+            "truy vấn global phải đi qua idx_messages_ts thay vì full scan: {plan}"
+        );
+    }
+
+    #[test]
+    fn save_sync_partition_batch_cancellable_stops_immediately() {
+        let dir = TempDir::new("sync_cancel_batch");
+        let db = Db::open(&dir.0).expect("open");
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let rows = vec![SyncMsgRow {
+            direction: "them".into(),
+            sender: "An".into(),
+            sender_uid: "u1".into(),
+            text: "không được chèn khi đã huỷ".into(),
+            ts: 2000,
+            msg_id: Some("mc1".into()),
+            cli_msg_id: None,
+            msg_type: "webchat".into(),
+            content: String::new(),
+            recall_ids: Vec::new(),
+            delete_ids: Vec::new(),
+        }];
+        let inserted = db.save_sync_partition_batch_cancellable("t1", &rows, None, Some(&cancel));
+        assert_eq!(inserted, 0);
+        assert_eq!(db.count_messages("t1"), 0);
+    }
+
+    #[test]
+    fn interrupt_all_and_switch_to_empty_allows_immediate_dir_delete() {
+        let dir = TempDir::new("logout_wipe_handles");
+        let db = Db::open_for_account(&dir.0, "998877").expect("open account");
+        db.cache_message("t1", "me", "Me", "bye", 3000, Some("mb1"), None, "webchat", "");
+        db.interrupt_all();
+        db.switch_to_empty().expect("switch_to_empty");
+        let acct_dir = dir.0.join("accounts").join("998877");
+        std::fs::remove_dir_all(&acct_dir).expect("xoá sạch thư mục tài khoản sau khi đóng handle");
+        assert!(!acct_dir.exists());
+    }
+
+    #[test]
+    fn latest_preview_and_sender_batch_matches_legacy_methods() {
+        let dir = TempDir::new("merged_preview_sender");
+        let db = Db::open(&dir.0).expect("open");
+        db.remember_user("111222333", "Lan Anh");
+        db.cache_message(
+            "g9",
+            "them",
+            "111222333",
+            "chào cả nhóm",
+            5000,
+            Some("mg9"),
+            None,
+            "webchat",
+            "",
+        );
+        let names = db.user_names();
+        let tids = vec!["g9".to_string()];
+        let (previews, senders) = db.latest_preview_and_sender_batch(&tids, &names);
+        assert_eq!(previews.get("g9").map(|p| p.1.as_str()), Some("chào cả nhóm"));
+        assert_eq!(
+            senders.get("g9"),
+            Some(&(false, "Lan Anh".to_string()))
+        );
     }
 }

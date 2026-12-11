@@ -261,6 +261,9 @@ fn file_name_hint(kind_hint: &str, title: &str, url: &str) -> String {
     if !t.is_empty() {
         return t.to_string();
     }
+    if let Some(ext) = zalo_app::media::data_image_ext(url) {
+        return format!("image.{ext}");
+    }
     let clean_url = url.split(['?', '#']).next().unwrap_or(url);
     if let Some(seg) = clean_url.rsplit('/').next().filter(|s| !s.is_empty()) {
         let decoded = crate::app::percent_decode_path(seg);
@@ -2270,7 +2273,7 @@ pub fn send_text_payload(
 
         if s.has_newer {
             s.has_newer = false;
-            if let Ok(mut local) = api::history_instant(&tid) {
+            if let Some(mut local) = api::history_cached_only(&tid) {
                 dedupe_messages(&mut local);
                 s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
                 s.messages = local;
@@ -4837,7 +4840,7 @@ pub fn jump_to_latest(store: Entity<AppStore>, cx: &mut App) {
         s.at_bottom = true;
         s.unread_below = 0;
         let mut had_cached = false;
-        if let Ok(mut local) = api::history_instant(&tid) {
+        if let Some(mut local) = api::history_cached_only(&tid) {
             dedupe_messages(&mut local);
             if !local.is_empty() {
                 had_cached = true;
@@ -5343,7 +5346,11 @@ pub fn copy_image_url_now(store: Entity<AppStore>, url: String, rot: u32, cx: &m
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res: Result<(), String> = spawn_bg(async move {
-            let raw_bytes: Vec<u8> = if clean.starts_with("http://")
+            let raw_bytes: Vec<u8> = if clean.starts_with("data:") {
+                zalo_app::media::decode_data_image_uri(&clean)
+                    .map(|(_, bytes)| bytes)
+                    .ok_or_else(|| "Dữ liệu hình ảnh không hợp lệ".to_string())?
+            } else if clean.starts_with("http://")
                 || clean.starts_with("https://")
                 || clean.starts_with("zasset://")
                 || clean.starts_with("/zasset/")

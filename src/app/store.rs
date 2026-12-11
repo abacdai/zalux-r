@@ -240,6 +240,8 @@ pub struct AppStore {
     pub global_msg_search_hits: Vec<(String, api::Message)>,
     pub global_msg_search_limit: usize,
     pub media_cache_rev: u64,
+    /// Cảnh báo khi OS Keyring không khả dụng (phiên đang chạy an toàn ở chế độ chỉ lưu RAM).
+    pub keyring_warning: Option<String>,
 }
 
 impl EventEmitter<AppEvent> for AppStore {}
@@ -253,6 +255,7 @@ impl AppStore {
     pub fn new() -> Self {
         let dir = system::window_state::shell_data_dir();
         let settings = system::window_state::load_shell_settings(&dir);
+        zalo_app::vault::set_allow_unencrypted_storage(settings.allow_unencrypted_storage);
         let quick_react_code = if !settings.quick_react_default.is_empty() {
             settings.quick_react_default.clone()
         } else {
@@ -458,6 +461,7 @@ impl AppStore {
             global_msg_search_hits: Vec::new(),
             global_msg_search_limit: 20,
             media_cache_rev: 0,
+            keyring_warning: None,
         }
     }
 
@@ -593,6 +597,7 @@ impl AppStore {
         self.at_bottom = true;
         self.unread_below = 0;
         self.uploads.clear();
+        self.keyring_warning = None;
         self.react_for = None;
         self.react_more_open = false;
         self.react_detail = None;

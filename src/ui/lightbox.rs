@@ -784,17 +784,19 @@ impl Render for LightboxView {
             },
         ));
 
-        // Mở ngoài
-        let url_ext = url.clone();
-        tools = tools.child(lb_tool_btn(
-            "lb-open-ext",
-            t(lang, "Mở bằng ứng dụng ngoài", "Open externally"),
-            IconKind::ExternalLink,
-            None,
-            move |_, _| {
-                crate::app::open_external(&url_ext);
-            },
-        ));
+        // Mở ngoài (chỉ hiển thị cho URL http/https; ảnh data:image/... offline không có link ngoài)
+        if !url.trim_start().starts_with("data:") {
+            let url_ext = url.clone();
+            tools = tools.child(lb_tool_btn(
+                "lb-open-ext",
+                t(lang, "Mở bằng ứng dụng ngoài", "Open externally"),
+                IconKind::ExternalLink,
+                None,
+                move |_, _| {
+                    crate::app::open_external(&url_ext);
+                },
+            ));
+        }
 
         // Đóng
         let view_close = cx.entity().clone();

@@ -138,6 +138,9 @@ pub struct ShellSettings {
     pub quick_react_bar: Vec<String>,
     /// Thư mục tải xuống mặc định do người dùng chọn (rỗng = tự nhận diện thư mục Downloads của OS).
     pub download_dir: String,
+    /// Cho phép lưu phiên/CSDL dạng không mã hoá khi OS Keyring không khả dụng (mặc định `false`:
+    /// chỉ giữ phiên trong RAM và cảnh báo rõ cho người dùng).
+    pub allow_unencrypted_storage: bool,
 }
 
 pub fn default_quick_react_bar() -> Vec<String> {
@@ -177,6 +180,7 @@ impl Default for ShellSettings {
             quick_react_default: "/-heart".to_string(),
             quick_react_bar: default_quick_react_bar(),
             download_dir: String::new(),
+            allow_unencrypted_storage: false,
         }
     }
 }
@@ -211,7 +215,8 @@ impl ShellSettings {
                 | "hide_typing"
                 | "hide_delivered"
                 | "hide_seen"
-                | "quick_reply_enabled" => {
+                | "quick_reply_enabled"
+                | "allow_unencrypted_storage" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
                         "send_on_enter" => out.send_on_enter = b,
@@ -226,6 +231,7 @@ impl ShellSettings {
                         "hide_typing" => out.hide_typing = b,
                         "hide_delivered" => out.hide_delivered = b,
                         "hide_seen" => out.hide_seen = b,
+                        "allow_unencrypted_storage" => out.allow_unencrypted_storage = b,
                         _ => out.quick_reply_enabled = b,
                     }
                 }
@@ -845,11 +851,13 @@ mod tests {
             quick_react_default: "/-heart".into(),
             quick_react_bar: default_quick_react_bar(),
             download_dir: String::new(),
+            allow_unencrypted_storage: false,
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 23);
+        assert_eq!(obj.len(), 24);
+        assert_eq!(v["allow_unencrypted_storage"], false);
         assert_eq!(v["theme"], "light");
         assert_eq!(v["lang"], "en");
         assert_eq!(v["font_size"], "lg");

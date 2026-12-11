@@ -781,8 +781,14 @@ pub fn threads_local_instant() -> Vec<Thread> {
         .filter(|r| !r.id.trim().is_empty() && r.id != "0")
         .map(|r| r.id.clone())
         .collect();
-    let previews = core().db.latest_previews_batch(&ids);
-    let sender_meta = core().db.latest_sender_meta_batch(&ids, &names);
+    let (previews, sender_meta) = core().db.latest_preview_and_sender_batch(&ids, &names);
+    if let Some(cloud_id) = convs
+        .iter()
+        .find(|r| r.conv_type == "cloud" && !r.id.trim().is_empty())
+        .map(|r| r.id.clone())
+    {
+        cache_send2me_id(Some(cloud_id));
+    }
     let mut out: Vec<Thread> = convs
         .into_iter()
         .filter(|r| !r.id.trim().is_empty() && r.id != "0")
@@ -2605,6 +2611,9 @@ pub fn clear_all_caches() {
     if let Ok(mut g) = aux_thread_cache().lock() {
         *g = (String::new(), Vec::new(), Vec::new(), Vec::new());
     }
+    if let Ok(mut g) = send2me_id_cache().lock() {
+        *g = None;
+    }
 }
 
 /// Số tin nhắn nạp mỗi trang khi cuộn lên xem lịch sử cũ (`history_before` / `prewarm_older`).
@@ -4098,7 +4107,12 @@ pub async fn lookup_saved_file(title: &str, href: &str) -> Option<String> {
     core().saved_file(title, href)
 }
 
-/// Thống kê dung lượng sử dụng của tài khoản hiện tại + dung lượng ổ đĩa.
+/// Pha 1 siêu nhanh (`< 5ms`): thống kê ổ đĩa, dung lượng DB và chỉ mục `local_files`.
+pub fn storage_summary_fast() -> zalo_app::media::AccountStorageSummary {
+    core().storage_summary_fast()
+}
+
+/// Thống kê dung lượng sử dụng đầy đủ của tài khoản hiện tại + dung lượng ổ đĩa.
 pub fn storage_summary() -> zalo_app::media::AccountStorageSummary {
     core().storage_summary()
 }
@@ -4118,6 +4132,7 @@ pub fn clear_account_storage(
 /// - Nâng cấp index gọn, dọn telemetry `propertyExt` vô nghĩa và `VACUUM` DB.
 pub fn run_background_storage_maintenance() {
     let c = core();
+    zalo_app::session::cleanup_trashed_account_dirs(&c.data_dir);
     let moved = c.migrate_legacy_downloads();
     if moved > 0 {
         tracing::info!("[storage] đã chuyển {moved} tệp cũ vào thư mục riêng theo hội thoại");
@@ -4857,19 +4872,27 @@ pub fn load_notif_read_state() -> (i64, std::collections::HashSet<String>) {
     (seen_ts, read_ids)
 }
 
-/// Lưu bền vững mốc `notifs_seen_ts` & danh sách ID thông báo đã xem vào SQLite `settings` theo tài khoản.
+/// Lưu bền vững mốc `notifs_seen_ts` & danh sách ID thông báo đã xem vào SQLite `settings`
+/// trên luồng nền `spawn_blocking` (0ms chặn luồng UI chính GPUI).
 pub fn save_notif_read_state(seen_ts: i64, read_ids: &std::collections::HashSet<String>) {
-    core()
-        .db
-        .set_setting("notifs_seen_ts", &seen_ts.to_string());
-    let mut vec: Vec<&String> = read_ids.iter().collect();
+    let mut vec: Vec<String> = read_ids.iter().cloned().collect();
     vec.sort();
     if vec.len() > 240 {
         vec.drain(0..vec.len() - 240);
     }
-    if let Ok(json) = serde_json::to_string(&vec) {
-        core().db.set_setting("notifs_read_ids", &json);
-    }
+    let json_opt = serde_json::to_string(&vec).ok();
+    let expected_gen = current_session_gen();
+    crate::app::tokio_rt().spawn_blocking(move || {
+        if current_session_gen() != expected_gen {
+            return;
+        }
+        core()
+            .db
+            .set_setting("notifs_seen_ts", &seen_ts.to_string());
+        if let Some(json) = json_opt {
+            core().db.set_setting("notifs_read_ids", &json);
+        }
+    });
 }
 
 pub async fn load_notifications(
@@ -6502,8 +6525,41 @@ pub async fn photo_thumb_bytes(url: &str, _width: u32) -> Option<Vec<u8>> {
     core().photo_raw(url).await.ok()
 }
 
+fn send2me_id_cache() -> &'static Mutex<Option<(u64, Option<String>)>> {
+    static CACHE: OnceLock<Mutex<Option<(u64, Option<String>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn cache_send2me_id(id: Option<String>) {
+    let gen = current_session_gen();
+    if let Ok(mut g) = send2me_id_cache().lock() {
+        *g = Some((gen, id));
+    }
+}
+
+/// Đọc nhanh `send2me_id` từ RAM cache (0ms, không bao giờ khoá SQLite trên luồng UI GPUI).
+/// Nếu cache lạnh thì khởi chạy warm-up 1 lần ở nền cho các lần gọi kế tiếp.
 pub fn send2me_id() -> Option<String> {
-    core().send2me_id()
+    let gen = current_session_gen();
+    if let Ok(g) = send2me_id_cache().lock() {
+        if let Some((cached_gen, ref val)) = *g {
+            if cached_gen == gen {
+                return val.clone();
+            }
+        }
+    }
+    crate::app::tokio_rt().spawn_blocking(move || {
+        if current_session_gen() != gen {
+            return;
+        }
+        let resolved = core().send2me_id();
+        if current_session_gen() == gen {
+            if let Ok(mut g) = send2me_id_cache().lock() {
+                *g = Some((gen, resolved));
+            }
+        }
+    });
+    None
 }
 
 fn sprite_candidates() -> Vec<std::path::PathBuf> {

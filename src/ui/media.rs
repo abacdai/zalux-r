@@ -299,6 +299,12 @@ pub fn media_src(kind_hint: &str, thumb: &str, url: &str, href: &str) -> MediaSr
 /// có đuôi, rồi tên trong URL, rồi `media.<ext>` theo loại.
 pub fn file_name_hint(kind_hint: &str, title: &str, url: &str) -> String {
     let t = title.trim();
+    if let Some(ext) = zalo_app::media::data_image_ext(url) {
+        if !t.is_empty() && !ext_of(t).is_empty() {
+            return t.to_string();
+        }
+        return format!("anh.{ext}");
+    }
     let title_ext = ext_of(t);
     let url_ext = ext_of(url);
     // Title nhìn như tên file (có đuôi) và đuôi khớp đuôi URL (hoặc URL không
@@ -503,5 +509,9 @@ mod tests {
         assert_eq!(file_name_hint("gif", "", ""), "anh-dong.gif");
         assert_eq!(file_name_hint("", "", ""), "anh.png");
         assert_eq!(file_name_hint("file", "khong duoi", ""), "te-p-dinh-kem");
+        assert_eq!(
+            file_name_hint("image", "", "data:image/png;base64,iVBORw0KGgoAAA/b/c.d=="),
+            "anh.png"
+        );
     }
 }

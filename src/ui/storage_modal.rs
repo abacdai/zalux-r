@@ -30,6 +30,8 @@ pub struct StorageModalView {
     search_input: Entity<InputState>,
     summary: Option<AccountStorageSummary>,
     loading: bool,
+    scanning_deep: bool,
+    scan_gen: u64,
     cleaning: bool,
     was_open: bool,
     /// `0` = Tất cả, `1` = Ảnh & Video, `2` = Tệp đính kèm.
@@ -59,6 +61,8 @@ impl StorageModalView {
             search_input,
             summary: None,
             loading: false,
+            scanning_deep: false,
+            scan_gen: 0,
             cleaning: false,
             was_open: false,
             scope: 0,
@@ -70,13 +74,39 @@ impl StorageModalView {
     }
 
     fn reload_summary(&mut self, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.loading || self.scanning_deep {
             return;
         }
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        let gen = self.scan_gen;
         self.loading = true;
+        self.scanning_deep = true;
         cx.notify();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let res = spawn_bg(async move {
+            // Pha 1 (< 5ms): hiển thị tức thì dung lượng ổ đĩa, DB và chỉ mục `local_files`.
+            let fast = spawn_bg(async move {
+                tokio::task::spawn_blocking(api::storage_summary_fast)
+                    .await
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let keep_going = this
+                .update(cx, |view, cx| {
+                    if view.scan_gen != gen {
+                        return false;
+                    }
+                    view.loading = false;
+                    view.summary = Some(fast);
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                return;
+            }
+            // Pha 2 (nền): cộng thêm dung lượng cây `thumbs/`, tệp chưa đánh chỉ mục và `downloads/` cũ.
+            let full = spawn_bg(async move {
                 tokio::task::spawn_blocking(api::storage_summary)
                     .await
                     .unwrap_or_default()
@@ -84,17 +114,21 @@ impl StorageModalView {
             .await
             .unwrap_or_default();
             let _ = this.update(cx, |view, cx| {
+                if view.scan_gen != gen {
+                    return;
+                }
                 view.loading = false;
+                view.scanning_deep = false;
                 let valid: HashSet<String> =
-                    res.threads.iter().map(|r| r.thread_id.clone()).collect();
+                    full.threads.iter().map(|r| r.thread_id.clone()).collect();
                 view.selected_threads.retain(|id| valid.contains(id));
-                if res.thumbs_bytes == 0 {
+                if full.thumbs_bytes == 0 {
                     view.select_thumbs = false;
                 }
-                if res.legacy_bytes == 0 {
+                if full.legacy_bytes == 0 {
                     view.select_legacy = false;
                 }
-                view.summary = Some(res);
+                view.summary = Some(full);
                 cx.notify();
             });
         })

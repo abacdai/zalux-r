@@ -601,6 +601,7 @@ impl AppCore {
     }
 
     /// Xuất (Save As) tệp/media ra đường dẫn do người dùng chọn (ví dụ `~/Downloads/...`):
+    /// - Hỗ trợ `data:image/<mime>;base64,...` (ví dụ mã QR chuyển khoản offline) ghi thẳng ra đĩa không cần mạng.
     /// - Nếu file đã tồn tại trong kho tài khoản (`local_files`), copy tức thì (0 tốn mạng).
     /// - Nếu chưa có, stream trực tiếp từ CDN Zalo ra đường dẫn đích (không giới hạn 32MB).
     /// - TUYỆT ĐỐI KHÔNG ghi đè đường dẫn kho nội bộ trong `local_files` bằng đường dẫn xuất ra ngoài
@@ -611,6 +612,23 @@ impl AppCore {
         url: &str,
         dest_path: &Path,
     ) -> Result<PathBuf, String> {
+        if let Some((_, bytes)) = decode_data_image_uri(url) {
+            if let Some(parent) = dest_path.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let tmp = dest_path.with_extension(format!("part.{}", nonce()));
+            if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e.to_string());
+            }
+            if let Err(e) = tokio::fs::rename(&tmp, dest_path).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e.to_string());
+            }
+            return Ok(dest_path.to_path_buf());
+        }
         let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
         if parsed.scheme() != "https" {
             return Err("chỉ lưu link https".into());
@@ -675,13 +693,29 @@ impl AppCore {
         Ok(dest_path.to_path_buf())
     }
 
-    /// Tải nguyên vẹn media Zalo vào thư mục đích `dir` (streaming không giới hạn 32MB).
+    /// Tải nguyên vẹn media Zalo vào thư mục đích `dir` (streaming không giới hạn 32MB),
+    /// hoặc giải mã trực tiếp `data:image/<mime>;base64,...` (như mã QR chuyển khoản offline).
     pub(crate) async fn save_original_to_dir(
         &self,
         url: &str,
         file_name: &str,
         dir: &Path,
     ) -> Result<PathBuf, String> {
+        if let Some((ext, bytes)) = decode_data_image_uri(url) {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .map_err(|e| e.to_string())?;
+            let fallback = format!("image.{ext}");
+            let mut name = sanitize_download_name(file_name, &fallback);
+            if name.is_empty() {
+                name = fallback;
+            }
+            let out = dir.join(&name);
+            tokio::fs::write(&out, &bytes)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(out);
+        }
         let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
         if parsed.scheme() != "https" {
             return Err("chỉ lưu link https".into());
@@ -784,23 +818,37 @@ impl AppCore {
     /// và ghi chỉ mục `local_files`. Sau khi chuyển, bấm Mở thư mục của hội thoại nào sẽ mở đúng
     /// thư mục riêng của hội thoại đó.
     pub fn migrate_legacy_downloads(&self) -> usize {
+        self.migrate_legacy_downloads_with_map(None).0
+    }
+
+    fn migrate_legacy_downloads_with_map(
+        &self,
+        precomputed_map: Option<&HashMap<String, (String, String)>>,
+    ) -> (usize, Option<HashMap<String, (String, String)>>) {
         if self.current_uid().is_none() {
-            return 0;
+            return (0, None);
         }
         let legacy_dl = self.data_dir.join("downloads");
         if !legacy_dl.is_dir() {
-            return 0;
+            return (0, None);
         }
         let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(&legacy_dl) {
             Ok(rd) => rd.flatten().filter(|e| e.path().is_file()).collect(),
-            Err(_) => return 0,
+            Err(_) => return (0, None),
         };
         if entries.is_empty() {
-            return 0;
+            return (0, None);
         }
-        let name_map = self.build_legacy_download_thread_map();
+        let owned_map;
+        let name_map = match precomputed_map {
+            Some(m) => m,
+            None => {
+                owned_map = self.build_legacy_download_thread_map();
+                &owned_map
+            }
+        };
         if name_map.is_empty() {
-            return 0;
+            return (0, precomputed_map.is_none().then(|| HashMap::new()));
         }
         let files_root = self.account_files_dir();
         let now = SystemTime::now()
@@ -856,16 +904,120 @@ impl AppCore {
                 moved += 1;
             }
         }
-        moved
+        (moved, None)
+    }
+
+    /// Pha 1 siêu nhanh (`< 5ms`): đọc ngay dung lượng ổ đĩa, dung lượng DB SQLite và chỉ mục
+    /// `local_files` (chạy trên `bg_read_conn`, không đi bộ cây `thumbs/` hay `downloads/`)
+    /// để Modal Quản lý dung lượng hiển thị tức thì ngay cả trên Windows NTFS có nhiều ảnh đệm.
+    pub fn storage_summary_fast(&self) -> AccountStorageSummary {
+        let acc_dir = self.account_data_dir();
+        let uid = self.current_uid().unwrap_or_default();
+        let (disk_total_bytes, disk_free_bytes) = disk_space_of(&acc_dir);
+        let db_path = acc_dir.join("zalo-lite.db");
+        let db_bytes = file_len(&db_path)
+            + file_len(&acc_dir.join("zalo-lite.db-wal"))
+            + file_len(&acc_dir.join("zalo-lite.db-shm"));
+        let thumbs_dir = self.account_thumbs_dir();
+        let files_root = self.account_files_dir();
+        let legacy_dl = self.data_dir.join("downloads");
+
+        let mut by_thread: HashMap<String, ThreadStorageRow> = HashMap::new();
+        let mut thread_samples: HashMap<String, Vec<(u64, String)>> = HashMap::new();
+        let mut files_bytes: u64 = 0;
+        let mut files_count: usize = 0;
+
+        for row in self.db.list_local_files() {
+            let p = PathBuf::from(&row.local_path);
+            if !p.starts_with(&files_root) {
+                continue;
+            }
+            let actual = row.size_bytes;
+            let tid = if row.thread_id.trim().is_empty() {
+                "_general".to_string()
+            } else {
+                row.thread_id.clone()
+            };
+            let folder_hint = files_root
+                .join(sanitize_thread_dir(&tid))
+                .to_string_lossy()
+                .to_string();
+            let nm = if !row.file_name.is_empty() {
+                row.file_name.clone()
+            } else {
+                p.file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            files_bytes = files_bytes.saturating_add(actual);
+            files_count += 1;
+            let entry = by_thread.entry(tid.clone()).or_insert_with(|| ThreadStorageRow {
+                thread_id: tid.clone(),
+                image_bytes: 0,
+                file_bytes: 0,
+                image_count: 0,
+                file_count: 0,
+                total_bytes: 0,
+                sample_files: Vec::new(),
+                folder_path: folder_hint.clone(),
+            });
+            if matches!(row.kind.as_str(), "image" | "video") {
+                entry.image_bytes = entry.image_bytes.saturating_add(actual);
+                entry.image_count += 1;
+            } else {
+                entry.file_bytes = entry.file_bytes.saturating_add(actual);
+                entry.file_count += 1;
+            }
+            entry.total_bytes = entry.image_bytes.saturating_add(entry.file_bytes);
+            if !nm.is_empty() {
+                thread_samples.entry(tid).or_default().push((actual, nm));
+            }
+        }
+
+        for (tid, mut items) in thread_samples {
+            items.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some(row) = by_thread.get_mut(&tid) {
+                row.sample_files = items.into_iter().take(3).map(|(_, n)| n).collect();
+            }
+        }
+        let mut threads: Vec<ThreadStorageRow> = by_thread.into_values().collect();
+        threads.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
+
+        AccountStorageSummary {
+            account_uid: uid,
+            disk_total_bytes,
+            disk_free_bytes,
+            db_bytes,
+            thumbs_bytes: 0,
+            thumbs_count: 0,
+            files_bytes,
+            files_count,
+            legacy_bytes: 0,
+            legacy_count: 0,
+            legacy_samples: Vec::new(),
+            legacy_dir: legacy_dl.to_string_lossy().to_string(),
+            thumbs_dir: thumbs_dir.to_string_lossy().to_string(),
+            threads,
+        }
     }
 
     /// Thống kê dung lượng chi tiết của tài khoản hiện tại + dung lượng ổ đĩa:
-    /// - Tự động chuyển tệp cũ trong `downloads/` vào đúng thư mục riêng từng hội thoại trước khi quét.
-    /// - Gộp toàn bộ cache ảnh xem trước (`accounts/<uid>/thumbs` + `thumbs/` cũ) vào 1 mục rõ ràng
-    ///   (an toàn 100% khi xoá vì ảnh tự tải lại khi cuộn xem).
-    /// - Kèm danh sách tên tệp tiêu biểu (`sample_files`) & thư mục riêng của từng hội thoại.
+    /// - Chỉ xây `build_legacy_download_thread_map()` tối đa 1 lần duy nhất nếu `downloads/` có tệp.
+    /// - Gộp toàn bộ cache ảnh xem trước (`accounts/<uid>/thumbs` + `thumbs/` cũ) vào 1 mục rõ ràng.
     pub fn storage_summary(&self) -> AccountStorageSummary {
-        let _ = self.migrate_legacy_downloads();
+        let legacy_dl = self.data_dir.join("downloads");
+        let legacy_has_files = legacy_dl.is_dir()
+            && std::fs::read_dir(&legacy_dl)
+                .ok()
+                .map(|mut rd| rd.any(|e| e.ok().is_some_and(|x| x.path().is_file())))
+                .unwrap_or(false);
+        let legacy_name_map: Option<HashMap<String, (String, String)>> = if legacy_has_files {
+            let map = self.build_legacy_download_thread_map();
+            let _ = self.migrate_legacy_downloads_with_map(Some(&map));
+            Some(map)
+        } else {
+            None
+        };
         let acc_dir = self.account_data_dir();
         let uid = self.current_uid().unwrap_or_default();
         let (disk_total_bytes, disk_free_bytes) = disk_space_of(&acc_dir);
@@ -984,14 +1136,11 @@ impl AppCore {
             }
         }
 
-        // 4. Quét `downloads/` cũ: ánh xạ ngược từng file về đúng hội thoại qua `zalo-lite.db`;
-        //    chỉ file nào thực sự không khớp hội thoại nào mới nằm ở mục `legacy_bytes` (kèm tên file mẫu).
-        let legacy_dl = self.data_dir.join("downloads");
+        // 4. Quét `downloads/` cũ: tái sử dụng bảng ánh xạ đã dựng (0% quét DB lặp lần 2).
         let mut legacy_bytes: u64 = 0;
         let mut legacy_count: usize = 0;
         let mut legacy_samples_raw: Vec<(u64, String)> = Vec::new();
-        if legacy_dl.is_dir() {
-            let name_to_thread = self.build_legacy_download_thread_map();
+        if let Some(ref name_to_thread) = legacy_name_map {
             let legacy_dl_str = legacy_dl.to_string_lossy().to_string();
             if let Ok(rd) = std::fs::read_dir(&legacy_dl) {
                 for ent in rd.flatten() {
@@ -1053,12 +1202,15 @@ impl AppCore {
         let mut map: HashMap<String, (String, String)> = HashMap::new();
         let rows: Vec<(String, String, String)> = self
             .db
-            .with_read(|conn| {
+            .with_bg_read(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT thread_id, COALESCE(text,''), COALESCE(content,'')
-                     FROM messages
-                     WHERE msg_type IN ('chat.file','share.file','chat.photo','chat.doodle','chat.video.msg','chat.video','chat.gif')
-                     ORDER BY ts DESC",
+                     FROM (
+                         SELECT thread_id, text, content, msg_type
+                         FROM messages
+                         ORDER BY ts DESC, id DESC LIMIT 25000
+                     )
+                     WHERE msg_type IN ('chat.file','share.file','chat.photo','chat.doodle','chat.video.msg','chat.video','chat.gif')",
                 )?;
                 let it = stmt.query_map([], |r| {
                     Ok((
@@ -3727,4 +3879,92 @@ mod tests {
         assert_eq!(photos[1]["href"], "https://cdn.zalo.me/v2.mp4");
         assert_eq!(photos[1]["thumb"], "https://cdn.zalo.me/t2.jpg");
     }
+
+    #[test]
+    fn decode_data_image_uri_handles_valid_and_invalid_inputs() {
+        use base64::Engine as _;
+        let payload = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+        let uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(payload)
+        );
+        assert_eq!(data_image_ext(&uri), Some("png"));
+        let (ext, decoded) = decode_data_image_uri(&uri).expect("decode png data uri");
+        assert_eq!(ext, "png");
+        assert_eq!(decoded, payload);
+
+        assert_eq!(data_image_ext("data:image/jpeg;base64,AAAA"), Some("jpg"));
+        assert_eq!(data_image_ext("https://example.com/a.png"), None);
+        assert!(decode_data_image_uri("data:image/svg+xml;base64,PHN2Zz4=").is_none());
+        assert!(decode_data_image_uri("data:image/png;base64,!!!not-base64!!!").is_none());
+    }
+
+    #[tokio::test]
+    async fn export_and_save_original_support_data_image_uri() {
+        use base64::Engine as _;
+        let (core, dir) = test_core("data-uri-export");
+        let payload = b"\x89PNG\r\n\x1a\nqr-offline-test";
+        let uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(payload)
+        );
+
+        let dest = dir.join("downloads").join("bank-qr.png");
+        let exported = core
+            .export_media_to_path("t1", &uri, &dest)
+            .await
+            .expect("export data uri");
+        assert_eq!(exported, dest);
+        assert_eq!(std::fs::read(&exported).unwrap(), payload);
+
+        let cloud_tmp = dir.join("cloud-tmp");
+        let saved = core
+            .save_original_to_dir(&uri, "anh.png", &cloud_tmp)
+            .await
+            .expect("save data uri to dir");
+        assert_eq!(saved, cloud_tmp.join("anh.png"));
+        assert_eq!(std::fs::read(&saved).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Trả đuôi ảnh chuẩn (`png`, `jpg`, `webp`, `gif`, `bmp`) nếu `src` là `data:image/<mime>;base64,...`.
+pub fn data_image_ext(src: &str) -> Option<&'static str> {
+    let rest = src.trim().strip_prefix("data:image/")?;
+    let (mime_part, _) = rest.split_once(";base64,")?;
+    let subtype = mime_part
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match subtype.as_str() {
+        "png" => Some("png"),
+        "jpeg" | "jpg" => Some("jpg"),
+        "webp" => Some("webp"),
+        "gif" => Some("gif"),
+        "bmp" => Some("bmp"),
+        _ => None,
+    }
+}
+
+/// Giải mã `data:image/<mime>;base64,<payload>` thành `(đuôi_file, bytes)` (tối đa 16 MiB).
+/// Dùng cho ảnh sinh cục bộ trong RAM (mã QR chuyển khoản offline, QR đăng nhập) để sao chép clipboard,
+/// tải về máy (Save As) và lưu vào My Documents mà không qua đường dẫn file OS (tránh lỗi `ENAMETOOLONG`).
+pub fn decode_data_image_uri(src: &str) -> Option<(&'static str, Vec<u8>)> {
+    use base64::Engine as _;
+    let ext = data_image_ext(src)?;
+    let (_, b64) = src.trim().split_once(";base64,")?;
+    let b64_clean = b64.trim();
+    if b64_clean.is_empty() || b64_clean.len() > 24 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64_clean)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    Some((ext, bytes))
 }

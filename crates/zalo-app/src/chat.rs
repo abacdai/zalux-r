@@ -1131,8 +1131,15 @@ impl AppCore {
         if !self.check_session_guard(&guard) {
             return 0;
         }
-        let mut total = self.db.backfill_cached_sender_names();
-        let unresolved = self.db.unresolved_sender_ids(thread_id, limit);
+        let db_read = self.db.clone();
+        let tid_owned = thread_id.map(str::to_string);
+        let (mut total, unresolved) = tokio::task::spawn_blocking(move || {
+            let t = db_read.backfill_cached_sender_names();
+            let u = db_read.unresolved_sender_ids(tid_owned.as_deref(), limit);
+            (t, u)
+        })
+        .await
+        .unwrap_or_default();
         if unresolved.is_empty() {
             return total;
         }
@@ -1212,7 +1219,10 @@ impl AppCore {
             }
         }
         if self.check_session_guard(&guard) {
-            total += self.db.resolve_sender_names(&mapping);
+            let db_write = self.db.clone();
+            total += tokio::task::spawn_blocking(move || db_write.resolve_sender_names(&mapping))
+                .await
+                .unwrap_or(0);
         }
         total
     }

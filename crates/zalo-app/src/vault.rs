@@ -12,9 +12,7 @@
 //! - Siết chặt quyền thư mục (`0700`) / tệp nhạy cảm & log (`0600`) trên Unix và xoá tệp cookie cũ tồn đọng.
 
 use std::path::Path;
-#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(test))]
 use std::sync::{Mutex, OnceLock};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -36,6 +34,47 @@ const ARGON2_PREFIX: &str = "argon2id$";
 static WARNED_VAULT: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
 static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
+/// Cờ tường minh cho phép lưu phiên/CSDL dạng không mã hoá khi OS Keyring không khả dụng.
+/// Mặc định `false` ở bản sản phẩm (chỉ giữ phiên trong RAM + cảnh báo UI, 0% âm thầm hạ cấp plaintext).
+/// Trong `#[cfg(test)]` mặc định `true` để tương thích các test đĩa cục bộ không có Keyring thật.
+static ALLOW_UNENCRYPTED_STORAGE: AtomicBool = AtomicBool::new(cfg!(test));
+static KEYRING_UNAVAILABLE_REASON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn reason_lock() -> &'static Mutex<Option<String>> {
+    KEYRING_UNAVAILABLE_REASON.get_or_init(|| Mutex::new(None))
+}
+
+/// Bật/tắt quyền lưu trữ không mã hoá khi OS Keyring vắng mặt (chỉ bật khi người dùng chủ động xác nhận).
+pub fn set_allow_unencrypted_storage(allow: bool) {
+    ALLOW_UNENCRYPTED_STORAGE.store(allow, Ordering::Release);
+}
+
+/// Kiểm tra xem người dùng có chủ động cho phép lưu không mã hoá khi OS Keyring không khả dụng hay không.
+pub fn allow_unencrypted_storage() -> bool {
+    if ALLOW_UNENCRYPTED_STORAGE.load(Ordering::Acquire) {
+        return true;
+    }
+    #[cfg(not(test))]
+    if std::env::var("ZALUX_ALLOW_UNENCRYPTED_STORAGE")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    false
+}
+
+/// Lý do gần nhất khiến OS Keyring không khả dụng (`None` khi Keyring hoạt động bình thường).
+pub fn keyring_unavailable_reason() -> Option<String> {
+    reason_lock().lock().ok().and_then(|g| g.clone())
+}
+
+#[cfg(not(test))]
+fn record_keyring_unavailable(reason: Option<String>) {
+    if let Ok(mut g) = reason_lock().lock() {
+        *g = reason;
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SessionSecretsPayload {
@@ -50,10 +89,12 @@ fn cache_lock() -> &'static Mutex<Option<[u8; 32]>> {
 
 #[cfg(not(test))]
 fn warn_vault_once(err: &str) {
+    record_keyring_unavailable(Some(err.to_string()));
     if !WARNED_VAULT.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "[vault] OS Keyring không khả dụng ({err}); tạm fallback chế độ không mã hoá \
-             tại chỗ. Cài/khởi động gnome-keyring hoặc KWallet (Linux) để bật bảo vệ toàn diện."
+            "[vault] OS Keyring không khả dụng ({err}); giữ phiên ở chế độ an toàn chỉ lưu RAM \
+             (không tự ý ghi secret/CSDL dạng rõ xuống đĩa). Bật gnome-keyring/KWallet/Credential Manager \
+             hoặc chủ động bật tuỳ chọn lưu không mã hoá trong Cài đặt."
         );
     }
 }
@@ -151,6 +192,7 @@ pub fn try_load_or_create_master_key() -> Result<[u8; 32], String> {
         if let Ok(mut g) = cache_lock().lock() {
             *g = Some(key);
         }
+        record_keyring_unavailable(None);
         Ok(key)
     }
 }

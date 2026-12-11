@@ -395,18 +395,13 @@ pub struct BankCardInfo {
 }
 
 impl BankCardInfo {
-    pub fn vietqr_url(&self) -> String {
+    /// Sinh mã QR chuyển khoản (chuẩn EMVCo NAPAS 247, gắn logo Zalux ở tâm) 100% OFFLINE
+    /// thành `data:image/png;base64,...` (không gửi số tài khoản hay tên chủ thẻ ra máy chủ ngoài).
+    pub fn bank_qr_url(&self) -> String {
         if self.bin.is_empty() || self.account_no.is_empty() {
             return String::new();
         }
-        let mut url = format!(
-            "https://img.vietqr.io/image/{}-{}-compact.png",
-            self.bin, self.account_no
-        );
-        if !self.holder.trim().is_empty() {
-            url.push_str(&format!("?accountName={}", urlencoding(self.holder.trim())));
-        }
-        url
+        crate::app::bank_qr::bank_qr_png_data_uri(&self.bin, &self.account_no)
     }
 }
 
@@ -4278,7 +4273,7 @@ fn render_contact_bubble(
 }
 
 // ---------------------------------------------------------------------------
-// Bank Card Bubble (ZInstant `zinstant.bankcard` + VietQR từ text)
+// Bank Card Bubble (ZInstant `zinstant.bankcard` + QR chuyển khoản từ text)
 // ---------------------------------------------------------------------------
 
 fn render_zinstant_bank_bubble(
@@ -4403,7 +4398,7 @@ fn render_bank_card(
     lang: Lang,
     cx: &mut App,
 ) -> AnyElement {
-    let qr_url = bank.vietqr_url();
+    let qr_url = bank.bank_qr_url();
     let seed = hash_u64(&format!("{}-{}-{}", bank.bin, bank.account_no, bank.holder));
     let st_cp = store.clone();
     let st_cp_all = store.clone();
@@ -4463,7 +4458,7 @@ fn render_bank_card(
                     div()
                         .text_size(px(10.5))
                         .text_color(pal.muted)
-                        .child(t(lang, "Chuyển khoản nhanh VietQR", "VietQR Quick Transfer")),
+                        .child(t(lang, "Chuyển khoản nhanh QR", "Quick QR Transfer")),
                 ),
         );
 
@@ -4519,7 +4514,7 @@ fn render_bank_card(
                 .border_color(hexa(0x0f172a, 0.08))
                 .flex_shrink_0()
                 .tooltip(move |window, cx| {
-                    Tooltip::new(t(lang, "Phóng to mã VietQR để quét", "Enlarge VietQR to scan"))
+                    Tooltip::new(t(lang, "Phóng to mã QR để quét", "Enlarge QR code to scan"))
                         .build(window, cx)
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -6362,7 +6357,7 @@ mod tests {
         assert_eq!(card.bank_name, "Vietcombank");
         assert_eq!(card.account_no, "0123456789");
         assert_eq!(card.holder, "NGUYEN VAN A");
-        assert!(card.vietqr_url().contains("970436-0123456789-compact.png"));
+        assert!(card.bank_qr_url().starts_with("data:image/png;base64,"));
     }
 
     #[test]

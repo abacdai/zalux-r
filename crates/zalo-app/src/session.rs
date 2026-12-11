@@ -151,8 +151,10 @@ impl AppCore {
     pub async fn qr_start(&self) -> Result<Value, String> {
         eprintln!("[qr] qr_start (pc flow)");
         // Xoá cookie / HTTP client của phiên trước để không dính phiên cũ khi quét tài khoản khác.
+        // Dùng `qr_http_client()` (không bật `cookie_store(true)`) để tránh `reqwest` gửi 2 header `Cookie:`
+        // lẫn lộn giữa `wpa.chat.zalo.me` và `qr.id.zalo.me` gây lỗi `getLoginInfo error_code: 102`.
         self.reset_account_caches();
-        let client = self.http_client()?;
+        let client = qr::qr_http_client().map_err(|e| e.to_string())?;
         let mut work_ctx = {
             let mut ctx = Self::lock(&self.ctx)?;
             *ctx = create_pc_context(None);
@@ -348,10 +350,13 @@ impl AppCore {
                 if sealed {
                     clear_legacy_secret();
                 }
+                let allow_plain = crate::vault::allow_unencrypted_storage();
+                let ram_only = !sealed && !allow_plain;
                 eprintln!(
-                    "[session] lưu phiên uid_len={} sealed_in_vault={} cookies_len={} services={}",
+                    "[session] lưu phiên uid_len={} sealed_in_vault={} ram_only={} cookies_len={} services={}",
                     sess.uid.len(),
                     sealed,
+                    ram_only,
                     cookies.len(),
                     sess.service_map
                         .as_object()
@@ -359,37 +364,51 @@ impl AppCore {
                         .unwrap_or(0)
                 );
 
-                let file = SessionFile {
-                    uid: sess.uid.clone(),
-                    encrypted_secrets,
-                    secret_key: if sealed {
-                        None
-                    } else {
-                        Some(sess.secret_key.clone())
-                    },
-                    imei: Some(if sess.imei.is_empty() {
-                        work_ctx.imei.clone().unwrap_or_default()
-                    } else {
-                        sess.imei.clone()
-                    }),
-                    cookies: if sealed {
-                        String::new()
-                    } else {
-                        cookies.clone()
-                    },
-                    service_map: sess.service_map.clone(),
-                    zpw_ws: sess.zpw_ws.clone(),
-                };
-                if let Err(e) = write_session(&self.data_dir, &file) {
-                    // Vẫn dùng được trong RAM; chỉ mất phiên khi khởi động lại.
-                    eprintln!("[session] không ghi được session.json: {e}");
+                let imei_val = Some(if sess.imei.is_empty() {
+                    work_ctx.imei.clone().unwrap_or_default()
+                } else {
+                    sess.imei.clone()
+                });
+                if ram_only {
+                    // Chính sách an toàn mặc định: khi OS Keyring không khả dụng và người dùng
+                    // chưa chủ động bật lưu không mã hoá, TUYỆT ĐỐI không ghi secret/cookie dạng rõ
+                    // xuống `session.json` — chỉ giữ phiên trong RAM và cảnh báo rõ lên giao diện.
+                    self.emit(
+                        "keyring-warning",
+                        json!({
+                            "ram_only": true,
+                            "reason": crate::vault::keyring_unavailable_reason().unwrap_or_default(),
+                        }),
+                    );
+                } else {
+                    let file = SessionFile {
+                        uid: sess.uid.clone(),
+                        encrypted_secrets,
+                        secret_key: if sealed {
+                            None
+                        } else {
+                            Some(sess.secret_key.clone())
+                        },
+                        imei: imei_val.clone(),
+                        cookies: if sealed {
+                            String::new()
+                        } else {
+                            cookies.clone()
+                        },
+                        service_map: sess.service_map.clone(),
+                        zpw_ws: sess.zpw_ws.clone(),
+                    };
+                    if let Err(e) = write_session(&self.data_dir, &file) {
+                        // Vẫn dùng được trong RAM; chỉ mất phiên khi khởi động lại.
+                        eprintln!("[session] không ghi được session.json: {e}");
+                    }
                 }
 
                 {
                     if let Ok(mut ctx) = Self::lock(&self.ctx) {
                         ctx.uid = Some(sess.uid.clone());
                         ctx.secret_key = Some(sess.secret_key.clone());
-                        ctx.imei = file.imei.clone();
+                        ctx.imei = imei_val;
                     }
                     if let Ok(mut c) = Self::lock(&self.cookies) {
                         *c = cookies;
@@ -649,55 +668,82 @@ impl AppCore {
     }
 
     /// Đăng xuất. `wipe=true` xoá luôn toàn bộ DB, tệp (`files/`), ảnh đệm (`thumbs/`) và log của tài khoản hiện tại trên máy.
+    /// Thiết kế không bao giờ treo trên Windows NTFS:
+    /// 1. Dừng sync/WS + gọi `db.interrupt_all()` (lock-free `sqlite3_interrupt()`) ngay lập tức.
+    /// 2. Giới hạn `logout_server()` tối đa 2 giây.
+    /// 3. Bỏ qua `db.wipe_all()` (`DELETE + VACUUM` hàng trăm nghìn dòng thừa) khi xoá thẳng thư mục `accounts/<uid>/`.
+    /// 4. Đóng sạch mọi handle SQLite bằng `switch_to_empty()`, rồi xoá thư mục với cơ chế retry + đổi tên `.trash-*`
+    ///    dự phòng nếu Windows Defender đang quét thoáng qua tệp trên NTFS.
     pub async fn logout(&self, wipe: bool) -> Result<(), String> {
         let acct_dir = self.account_data_dir();
-        // Báo máy chủ Zalo thu hồi phiên (`POST /api/v2/login/logOut`, 12743) best-effort trước khi xoá local.
-        let _ = self.logout_server().await;
-        self.bump_session_gen();
+        let data_dir = self.data_dir.clone();
+
+        // 1. Dừng ngay toàn bộ sync, cuộc gọi, và ngắt mọi truy vấn SQLite đang kẹt TRƯỚC khi chờ mạng.
         self.set_cancel(true);
         let _ = self.call.hangup();
         crate::group_engine::force_stop(self);
         crate::sync::reset_state(self);
+        self.db.interrupt_all();
+
+        // 2. Báo máy chủ Zalo thu hồi phiên best-effort với timeout cứng 2 giây (tránh treo khi mạng yếu).
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.logout_server()).await;
+
+        self.bump_session_gen();
         self.stop_live();
         self.next_qr_generation();
-        if wipe {
-            self.db.wipe_all()?;
-        }
         self.clear_session_state()?;
-        // Đóng toàn bộ 3 kết nối SQLite (`conn`, `read_conn`, `search_conn`) trên `accounts/<uid>/zalo-lite.db`
-        // TRƯỚC khi xoá thư mục tài khoản trên đĩa.
-        let _ = self.db.switch_to_empty();
+
+        let accounts_root = data_dir.join("accounts");
+        let is_isolated_account_dir =
+            acct_dir != data_dir && acct_dir.starts_with(&accounts_root);
+
+        // 3. Đóng toàn bộ handle SQLite (`conn`, `read_conn`, `bg_read_conn`, `search_conn`) trên `spawn_blocking`.
+        //    CHỈ chạy `wipe_all()` khi không có thư mục tài khoản riêng (fallback hiếm trên DB legacy/in-memory).
+        let db_close = self.db.clone();
+        let wipe_fallback_sql = wipe && !is_isolated_account_dir;
+        let _ = tokio::task::spawn_blocking(move || {
+            if wipe_fallback_sql {
+                let _ = db_close.wipe_all();
+            }
+            let _ = db_close.switch_to_empty();
+        })
+        .await;
+
+        // 4. Xoá thư mục tài khoản + tệp tạm trên luồng blocking (an toàn trên Windows NTFS).
         if wipe {
-            let accounts_root = self.data_dir.join("accounts");
-            if acct_dir != self.data_dir && acct_dir.starts_with(&accounts_root) {
-                let _ = std::fs::remove_dir_all(&acct_dir);
-            }
-            for name in [
-                "sync.log",
-                "sync.log.1",
-                "ws.log",
-                "call.log",
-                "call.log.1",
-                "group.log",
-                "ui.log",
-                "app.log.old",
-                "zalux-packs.json",
-            ] {
-                let _ = std::fs::remove_file(acct_dir.join(name));
-                let _ = std::fs::remove_file(self.data_dir.join(name));
-            }
-            // `app.log` đang được stderr của tiến trình ghi vào → cắt rỗng thay vì xoá
-            // (xoá trên Unix chỉ unlink, log mới mất; trên Windows xoá thất bại).
-            if let Ok(f) = std::fs::OpenOptions::new()
-                .write(true)
-                .open(self.data_dir.join("app.log"))
-            {
-                let _ = f.set_len(0);
-            }
-            // Bộ đệm dùng chung suy ra từ nội dung tin nhắn: template rich message và ảnh dán tạm.
-            for sub in ["rich-cache", "paste"] {
-                let _ = std::fs::remove_dir_all(self.data_dir.join(sub));
-            }
+            let acct_rm = acct_dir.clone();
+            let data_rm = data_dir.clone();
+            let accounts_root_rm = accounts_root.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if is_isolated_account_dir {
+                    remove_dir_windows_safe(&acct_rm, &accounts_root_rm);
+                }
+                for name in [
+                    "sync.log",
+                    "sync.log.1",
+                    "ws.log",
+                    "call.log",
+                    "call.log.1",
+                    "group.log",
+                    "ui.log",
+                    "app.log.old",
+                    "zalux-packs.json",
+                ] {
+                    let _ = std::fs::remove_file(acct_rm.join(name));
+                    let _ = std::fs::remove_file(data_rm.join(name));
+                }
+                // `app.log` đang được stderr của tiến trình ghi vào → cắt rỗng thay vì xoá.
+                if let Ok(f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(data_rm.join("app.log"))
+                {
+                    let _ = f.set_len(0);
+                }
+                for sub in ["rich-cache", "paste"] {
+                    let _ = std::fs::remove_dir_all(data_rm.join(sub));
+                }
+            })
+            .await;
         }
         match std::fs::remove_file(session_path(&self.data_dir)) {
             Ok(()) => {}
@@ -714,6 +760,57 @@ impl AppCore {
     fn emit_status(&self, value: Value) {
         self.set_last_status(value.clone());
         self.emit("qr-status", value);
+    }
+}
+
+/// Xoá thư mục tài khoản an toàn trên Windows NTFS:
+/// thử xoá trực tiếp tối đa 4 nhịp (cách 80ms) để vượt qua khoá tạm của Windows Defender;
+/// nếu vẫn vướng handle, đổi tên sang `accounts/.trash-<ts>` rồi dọn ở nền / lần khởi động sau
+/// để người dùng thoát ngay trong `< 300ms`.
+pub(crate) fn remove_dir_windows_safe(dir: &Path, accounts_root: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    for attempt in 0..4 {
+        if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+            return;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let stem = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("acct");
+    let trash_dir = accounts_root.join(format!(".trash-{stem}-{ts}"));
+    if std::fs::rename(dir, &trash_dir).is_ok() {
+        std::thread::spawn(move || {
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if std::fs::remove_dir_all(&trash_dir).is_ok() || !trash_dir.exists() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// Dọn mọi thư mục `accounts/.trash-*` còn sót lại từ lượt đăng xuất xoá DB trước (chạy nền lúc khởi động).
+pub fn cleanup_trashed_account_dirs(data_dir: &Path) {
+    let accounts_root = data_dir.join("accounts");
+    let Ok(rd) = std::fs::read_dir(&accounts_root) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with(".trash-") {
+            let _ = std::fs::remove_dir_all(ent.path());
+        }
     }
 }
 

@@ -194,11 +194,35 @@ pub struct SyncManager {
     inner: Mutex<Inner>,
     queue: Mutex<Option<mpsc::UnboundedSender<core_sync::UploadBatch>>>,
     rpc_ack_waiters: Mutex<HashMap<String, tokio::sync::oneshot::Sender<(i64, String)>>>,
+    /// Cờ huỷ đồng bộ không khoá (lock-free) để `worker`, `process_batch` và
+    /// `save_sync_partition_batch_cancellable` dừng ngay trong < 5ms.
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Đánh thức ngay mọi tác vụ đang chờ tải HTTP hoặc `rx.recv()` khi người dùng bấm Huỷ.
+    cancel_notify: Arc<tokio::sync::Notify>,
 }
 
 impl SyncManager {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, String> {
         self.inner.lock().map_err(|e| format!("sync lock: {e}"))
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn signal_cancel(&self) {
+        self.cancel_flag
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.cancel_notify.notify_waiters();
+        if let Ok(mut w) = self.rpc_ack_waiters.lock() {
+            w.clear();
+        }
+    }
+
+    fn reset_cancel(&self) {
+        self.cancel_flag
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -527,7 +551,6 @@ fn complete_synced_so_far(core: &AppCore, reason: &str) {
     if !core.check_session_guard(&guard) {
         return;
     }
-    core.db.set_setting("initial_sync_done", "1");
     let core_res = core.clone();
     tokio::spawn(async move {
         if !core_res.check_session_guard(&guard) {
@@ -538,7 +561,7 @@ fn complete_synced_so_far(core: &AppCore, reason: &str) {
         let guard_chk = guard.clone();
         let _ = tokio::task::spawn_blocking(move || {
             if core_chk.check_session_guard(&guard_chk) {
-                let _ = db_rep.repair_synced_message_labels();
+                db_rep.set_setting("initial_sync_done", "1");
                 let rx_fixed = db_rep.backfill_reactions_from_ledger();
                 if rx_fixed > 0 {
                     slog(
@@ -796,6 +819,7 @@ async fn start_with_mode(
             return Err("Đang đồng bộ rồi".into());
         }
         // Giữ chỗ ngay để hai lần bấm liên tiếp không cùng khởi động.
+        mgr.reset_cancel();
         st.running = true;
         st.done = false;
         st.error = None;
@@ -1060,10 +1084,9 @@ fn try_retry_sync_type_zero(core: &AppCore, reason: &str) -> bool {
 }
 
 pub async fn cancel(core: &AppCore) -> Result<(), String> {
-    if core.db.setting("initial_sync_done").is_none() {
-        core.db.set_setting("initial_sync_done", "skipped");
-    }
     let mgr = core.sync.clone();
+    // 1. Bật cờ huỷ lock-free + đánh thức mọi tác vụ tải/ghi TRƯỚC khi đụng DB (`< 1ms`).
+    mgr.signal_cancel();
     let (sids, running) = {
         let mut st = mgr.lock()?;
         if !st.running {
@@ -1078,18 +1101,22 @@ pub async fn cancel(core: &AppCore) -> Result<(), String> {
         emit(core, &st);
         (sids, true)
     };
-    if !running {
-        return Ok(());
-    }
-    release_sids_list(core, sids, core_sync::RELEASE_USER_CANCEL, "req_sync_cancel");
-    slog(core, "CANCELLED");
     if let Ok(mut q) = mgr.queue.lock() {
         *q = None;
     }
-    let db_res = core.db.clone();
-    std::thread::spawn(move || {
-        db_res.resume_fts5_after_bulk_sync();
-        db_res.shrink_memory();
+    if !running {
+        return Ok(());
+    }
+    slog(core, "CANCELLED");
+    // 2. Gửi gói WS `RELEASE_USER_CANCEL` và ghi cờ `initial_sync_done = skipped` ở nền
+    //    (không bao giờ chặn thao tác bấm Huỷ của người dùng, và KHÔNG chạy `ANALYZE`/FTS5 ngay lúc huỷ).
+    release_sids_list(core, sids, core_sync::RELEASE_USER_CANCEL, "req_sync_cancel");
+    let db_skip = core.db.clone();
+    tokio::task::spawn_blocking(move || {
+        if db_skip.setting("initial_sync_done").is_none() {
+            db_skip.set_setting("initial_sync_done", "skipped");
+        }
+        db_skip.shrink_memory();
     });
     Ok(())
 }
@@ -1099,9 +1126,10 @@ pub fn status(mgr: &SyncManager) -> Result<Value, String> {
     Ok(progress_json(&st))
 }
 
-/// Dừng ngay khi đăng xuất / xoá dữ liệu.
+/// Dừng ngay khi đăng xuất / xoá dữ liệu (tuyệt đối KHÔNG chạy `ANALYZE`/FTS5 trên DB sắp đóng/xoá).
 pub fn force_stop(core: &AppCore) {
     let mgr = core.sync.clone();
+    mgr.signal_cancel();
     let sids = {
         let Ok(mut st) = mgr.lock() else { return };
         if !st.running {
@@ -1116,16 +1144,11 @@ pub fn force_stop(core: &AppCore) {
         emit(core, &st);
         sids
     };
-    release_sids_list(core, sids, core_sync::RELEASE_USER_CANCEL, "req_sync_logout");
-    slog(core, "FORCE STOP");
     if let Ok(mut q) = mgr.queue.lock() {
         *q = None;
-    };
-    let db_res = core.db.clone();
-    std::thread::spawn(move || {
-        db_res.resume_fts5_after_bulk_sync();
-        db_res.shrink_memory();
-    });
+    }
+    release_sids_list(core, sids, core_sync::RELEASE_USER_CANCEL, "req_sync_logout");
+    slog(core, "FORCE STOP");
 }
 
 // ---------------------------------------------------------------------------
@@ -1472,6 +1495,12 @@ async fn worker(
     let mut deferred: Vec<(QueuedBatch, Instant)> = Vec::new();
     let mut channel_open = true;
     loop {
+        if mgr.is_cancelled() {
+            // `Drop` của `QueuedBatch` tự động gọi `.abort()` lên toàn bộ HTTP prefetch đang bay.
+            prefetched.clear();
+            deferred.clear();
+            return;
+        }
         if channel_open {
             channel_open = enqueue_prefetched_burst(&core, &mgr, &mut rx, &mut prefetched);
         }
@@ -1561,7 +1590,16 @@ async fn worker(
             return;
         }
 
-        match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+        let recv_res = tokio::select! {
+            biased;
+            _ = mgr.cancel_notify.notified() => {
+                prefetched.clear();
+                deferred.clear();
+                return;
+            }
+            r = tokio::time::timeout(Duration::from_secs(2), rx.recv()) => r,
+        };
+        match recv_res {
             Ok(Some(batch)) => {
                 let (valid, seen) = mgr
                     .lock()
@@ -1830,19 +1868,34 @@ async fn process_batch(
     if batch.err != 0 {
         return Err(format!("server báo lỗi {}", batch.err));
     }
-    if batch.msg_url.is_empty() {
+    if batch.msg_url.is_empty() || mgr.is_cancelled() {
         return Ok(());
     }
     let guard = core.session_guard();
     let uid_0 = guard.uid.clone();
 
     let blob = match prefetched_dl {
-        Some(dl) => dl.await.map_err(|e| format!("prefetch join: {e}"))??,
-        None => core_sync::download(&batch.msg_url)
-            .await
-            .map_err(|e| e.to_string())?,
+        Some(mut dl) => {
+            tokio::select! {
+                biased;
+                _ = mgr.cancel_notify.notified() => {
+                    dl.abort();
+                    return Ok(());
+                }
+                res = &mut dl => res.map_err(|e| format!("prefetch join: {e}"))??,
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                _ = mgr.cancel_notify.notified() => {
+                    return Ok(());
+                }
+                res = core_sync::download(&batch.msg_url) => res.map_err(|e| e.to_string())?,
+            }
+        }
     };
-    if !core.check_session_guard(&guard) {
+    if mgr.is_cancelled() || !core.check_session_guard(&guard) {
         return Ok(());
     }
     if blob.len() > MAX_SYNC_BLOB_BYTES {
@@ -1890,6 +1943,7 @@ async fn process_batch(
     } else {
         (None, Some((gmap, me_global.clone(), me_uid.clone())))
     };
+    let cancel_dec = mgr.cancel_flag.clone();
     let dec = tokio::task::spawn_blocking(move || -> Result<DecodedBatch, String> {
         let mut zp = Zproto::new().map_err(|e| e.to_string())?;
         let mut rec = record;
@@ -1898,6 +1952,9 @@ async fn process_batch(
         let mut prepared: Vec<PreparedPartition> = Vec::new();
         let mut proto_errors: Vec<String> = Vec::new();
         for (start, end) in chunk_ranges {
+            if cancel_dec.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             let chunk = &blob[start..end];
             let plain = if batch_type == core_sync::BATCH_METADATA {
                 let m = zp
@@ -2004,15 +2061,26 @@ async fn process_batch(
             let db = core.db.clone();
             let core_chk = core.clone();
             let guard_chk = guard.clone();
+            let cancel_db = mgr.cancel_flag.clone();
             let results = tokio::task::spawn_blocking(move || {
                 let mut out = Vec::with_capacity(prepared.len());
                 let mut wm_batch = Vec::with_capacity(prepared.len());
                 for (part_id, thread, msg_len, min_ts, max_ts, rows, conv_upd) in prepared {
-                    if !core_chk.check_session_guard(&guard_chk) {
+                    if cancel_db.load(std::sync::atomic::Ordering::Acquire)
+                        || !core_chk.check_session_guard(&guard_chk)
+                    {
                         break;
                     }
                     let t_save = Instant::now();
-                    let n = db.save_sync_partition_batch(&thread, &rows, conv_upd.as_ref());
+                    let n = db.save_sync_partition_batch_cancellable(
+                        &thread,
+                        &rows,
+                        conv_upd.as_ref(),
+                        Some(cancel_db.as_ref()),
+                    );
+                    if cancel_db.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     let pkey = normalize_partition(&part_id);
                     wm_batch.push((
                         pkey,
@@ -2024,7 +2092,10 @@ async fn process_batch(
                     let save_ms = t_save.elapsed().as_millis();
                     out.push((part_id, msg_len, min_ts, n, save_ms));
                 }
-                if !wm_batch.is_empty() && core_chk.check_session_guard(&guard_chk) {
+                if !wm_batch.is_empty()
+                    && !cancel_db.load(std::sync::atomic::Ordering::Acquire)
+                    && core_chk.check_session_guard(&guard_chk)
+                {
                     db.upsert_sync_watermarks_batch(&wm_batch);
                 }
                 out
@@ -2032,7 +2103,7 @@ async fn process_batch(
             .await
             .map_err(|e| e.to_string())?;
 
-            if !core.check_session_guard(&guard) {
+            if mgr.is_cancelled() || !core.check_session_guard(&guard) {
                 return Ok(());
             }
 
@@ -2918,7 +2989,6 @@ async fn on_message_session_finished(
         if !core.check_session_guard(&guard) {
             return Ok(());
         }
-        core.db.set_setting("initial_sync_done", "1");
         let core_res = core.clone();
         tokio::spawn(async move {
             if !core_res.check_session_guard(&guard) {
@@ -2929,7 +2999,7 @@ async fn on_message_session_finished(
             let guard_chk = guard.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 if core_chk.check_session_guard(&guard_chk) {
-                    let _ = db_rep.repair_synced_message_labels();
+                    db_rep.set_setting("initial_sync_done", "1");
                     let rx_fixed = db_rep.backfill_reactions_from_ledger();
                     if rx_fixed > 0 {
                         slog(

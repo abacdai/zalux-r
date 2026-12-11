@@ -491,6 +491,26 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             chat_actions::load_threads(store.clone(), cx);
         }
         "system-event" => handle_system_event(store, payload, cx),
+        "keyring-warning" => {
+            let reason = payload
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            store.update(cx, |s, cx| {
+                let msg = if s.lang().is_en() {
+                    "OS Keyring unavailable — running in RAM-only mode (session & DB are not written unencrypted to disk). Enable OS Keyring to persist securely.".to_string()
+                } else {
+                    "OS Keyring chưa sẵn sàng — phiên đang chạy an toàn ở chế độ chỉ lưu RAM (không ghi secret/CSDL dạng rõ xuống đĩa). Hãy bật OS Keyring để lưu đăng nhập an toàn.".to_string()
+                };
+                s.keyring_warning = Some(if reason.is_empty() {
+                    msg.clone()
+                } else {
+                    format!("{msg} ({reason})")
+                });
+                s.show_toast(msg, true, cx);
+            });
+        }
         _ => {}
     }
 }
@@ -1532,7 +1552,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                         // còn tin đối phương chỉ tăng badge `unread_below`.
                         if m.mine {
                             s.has_newer = false;
-                            if let Ok(mut local) = api::history_instant(&tid) {
+                            if let Some(mut local) = api::history_cached_only(&tid) {
                                 dedupe_messages(&mut local);
                                 s.has_older = local.len() >= crate::app::chat_actions::INITIAL_CHAT_LIMIT;
                                 s.messages = local;
@@ -2289,7 +2309,7 @@ fn sys_call_decline_with_reply(store: Entity<AppStore>, message: String, cx: &mu
                     if s.active.as_deref() == Some(peer_uid.as_str()) {
                         if s.has_newer {
                             s.has_newer = false;
-                            if let Ok(mut local) = api::history_instant(&peer_uid) {
+                            if let Some(mut local) = api::history_cached_only(&peer_uid) {
                                 dedupe_messages(&mut local);
                                 s.has_older = local.len() >= crate::app::chat_actions::INITIAL_CHAT_LIMIT;
                                 s.messages = local;

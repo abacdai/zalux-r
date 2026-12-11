@@ -620,17 +620,29 @@ fn main() {
                         cx.background_executor()
                             .timer(std::time::Duration::from_secs(45))
                             .await;
-                        let _ = cx.update(|cx| {
-                            if cx.windows().is_empty() && !system::is_quitting() {
-                                app::media_cache::trim_for_tray();
-                                let dropped = app::media_cache::flush_dropped_images(cx);
-                                api::shrink_db_memory();
-                                app::media_cache::purge_allocator_memory();
-                                tracing::info!(
-                                    "[ram] đã thu gọn RAM ở chế độ khay hệ thống (drop_image={dropped}, db_shrink=true)"
-                                );
-                            }
-                        });
+                        let should_shrink = cx
+                            .update(|cx| {
+                                if cx.windows().is_empty() && !system::is_quitting() {
+                                    app::media_cache::trim_for_tray();
+                                    let dropped = app::media_cache::flush_dropped_images(cx);
+                                    Some(dropped)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(dropped) = should_shrink {
+                            let _ = app::spawn_bg(async move {
+                                let _ = tokio::task::spawn_blocking(|| {
+                                    api::shrink_db_memory();
+                                    app::media_cache::purge_allocator_memory();
+                                })
+                                .await;
+                            })
+                            .await;
+                            tracing::info!(
+                                "[ram] đã thu gọn RAM ở chế độ khay hệ thống (drop_image={dropped}, db_shrink=true)"
+                            );
+                        }
                     })
                     .detach();
                 }
