@@ -152,10 +152,29 @@ pub fn clear_cookies() {
 
 pub fn cookie_header() -> String {
     let j = jar().lock().unwrap_or_else(|e| e.into_inner());
-    j.iter()
+    let mut pairs: Vec<(&String, &String)> = j.iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    pairs
+        .into_iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// Kiểm tra xem jar thủ công đã nhận được cookie phiên (`zpw_sek`) từ bước xác nhận QR hay chưa.
+pub fn has_session_cookie() -> bool {
+    let j = jar().lock().unwrap_or_else(|e| e.into_inner());
+    j.get("zpw_sek")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Danh sách TÊN cookie hiện có trong jar (chỉ tên, tuyệt đối không lộ giá trị bí mật).
+pub fn cookie_names() -> Vec<String> {
+    let j = jar().lock().unwrap_or_else(|e| e.into_inner());
+    let mut names: Vec<String> = j.keys().cloned().collect();
+    names.sort();
+    names
 }
 
 pub const ACCOUNT_PAGE: &str = "https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F";

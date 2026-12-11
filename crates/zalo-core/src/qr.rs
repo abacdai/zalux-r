@@ -106,6 +106,24 @@ pub fn http_client_ua(ua: &str) -> Result<reqwest::Client> {
     b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
 }
 
+/// HTTP client chuyên biệt cho luồng QR PC (`reqqr` → `pc-status` → `getLoginInfo`):
+/// **KHÔNG bật `cookie_store(true)`** vì luồng QR đã tự quản lý và bắc cầu cookie xuyên domain
+/// (`wpa.chat.zalo.me` ↔ `qr.id.zalo.me`) qua `webqr::absorb_cookies` + `webqr::cookie_header`.
+/// Bật song song `cookie_store(true)` + `.header("cookie", ...)` làm `reqwest` gửi **2 header `Cookie:`**
+/// (chứa `zpw_sek` cũ lẫn mới) khiến `getLoginInfo` trả lỗi `error_code: 102`!
+pub fn qr_http_client() -> Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .http1_only()
+        .pool_idle_timeout(std::time::Duration::from_secs(15))
+        .cookie_store(false)
+        .user_agent(crate::context::PC_USER_AGENT);
+    if let Some(p) = lab_proxy() {
+        b = b.proxy(reqwest::Proxy::all(p).map_err(|e| ZaloApiError::Message(e.to_string()))?);
+    }
+    b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
+}
+
 pub fn http_client() -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -225,26 +243,47 @@ pub enum QrStatus {
     },
 }
 
+/// Phân loại phản hồi từ `chk_wait_scan`:
+/// - Trên iPhone (iOS Zalo), ngay khi vừa quét mã (CHƯA bấm xác nhận "Đăng nhập"), `chk_wait_scan`
+///   có thể trả đồng thời `avatar`, `display_name` VÀ `uid`, nhưng server CHƯA cấp cookie phiên `zpw_sek`!
+/// - Do đó khi có `avatar`/`display_name` HOẶC chưa có cookie `zpw_sek`, BẮT BUỘC trả `QrStatus::Scanned`
+///   để vòng poll gọi tiếp `chk_wait_cfirm` (`poll_confirm`) lấy cookie `zpw_sek` hợp lệ (tránh lỗi 102).
+fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) -> QrStatus {
+    let data = &resp["data"];
+    let avatar = data
+        .get("avatar")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_string();
+    let name = data
+        .get("display_name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .to_string();
+    let has_profile_preview = !avatar.is_empty() || !name.is_empty();
+    if has_profile_preview {
+        return QrStatus::Scanned { avatar, name };
+    }
+    if json_uid_string(data.get("uid")).is_some() {
+        if has_session_cookie {
+            return QrStatus::Confirmed(data.clone());
+        }
+        return QrStatus::Scanned { avatar, name };
+    }
+    if let Some(nq) = extract_fresh_qr(resp) {
+        return nq;
+    }
+    expired_or(resp)
+}
+
 /// Step 2a: poll the `chk_wait_scan` URL. Scanned when avatar/display_name present.
 pub async fn poll_scan(client: &reqwest::Client, scan_url: &str) -> Result<QrStatus> {
     let resp = fetch_json_tolerant(client, scan_url).await?;
     let Some(resp) = resp else { return Ok(QrStatus::Waiting) };
-    let data = &resp["data"];
-    if json_uid_string(data.get("uid")).is_some() {
-        return Ok(QrStatus::Confirmed(data.clone()));
-    }
-    if data.get("avatar").and_then(|a| a.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-        || data.get("display_name").and_then(|n| n.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-    {
-        return Ok(QrStatus::Scanned {
-            avatar: data.get("avatar").and_then(|a| a.as_str()).unwrap_or("").to_string(),
-            name: data.get("display_name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
-        });
-    }
-    if let Some(nq) = extract_fresh_qr(&resp) {
-        return Ok(nq);
-    }
-    Ok(expired_or(&resp))
+    Ok(classify_scan_response(
+        &resp,
+        crate::webqr::has_session_cookie(),
+    ))
 }
 
 /// Step 2b: poll the `chk_wait_cfirm` URL. Confirmed when `data.uid` appears.
@@ -524,8 +563,15 @@ pub struct LoggedSession {
 }
 
 /// Step 3: after QR confirmed — getServerInfo (unsigned then signed) + getLoginInfo.
-pub async fn complete_login(client: &reqwest::Client, ctx: &mut Context) -> Result<LoggedSession> {
-    eprintln!("[login] 3a getServerInfo unsigned");
+/// Luôn dùng `qr_http_client()` (`.cookie_store(false)`) để đảm bảo chỉ gửi ĐÚNG 1 header `Cookie:`
+/// sạch từ `webqr::cookie_header()` (0% trùng lặp header Cookie gây lỗi `102`), kèm retry ngắn
+/// khi `wpa.chat.zalo.me` trễ đồng bộ phiên `zpw_sek` vài trăm ms ngay sau khi điện thoại xác nhận.
+pub async fn complete_login(_client: &reqwest::Client, ctx: &mut Context) -> Result<LoggedSession> {
+    let client = qr_http_client()?;
+    eprintln!(
+        "[login] 3a getServerInfo unsigned (cookies={:?})",
+        crate::webqr::cookie_names()
+    );
     // 3a. getServerInfo unsigned (mirrors official client first call; extra params best-effort).
     let mut p = BTreeMap::new();
     p.insert("imei".into(), ctx.imei.clone().unwrap_or_default());
@@ -559,36 +605,64 @@ pub async fn complete_login(client: &reqwest::Client, ctx: &mut Context) -> Resu
         .json()
         .await
         .map_err(|e| ZaloApiError::Message(format!("getServerInfo(2): {e}")))?;
-    eprintln!("[login] 3c getLoginInfo");
-    // 3c. getLoginInfo with a fresh per-request key (same encryptParam shape as reqqr).
+
     let imei = ctx.imei.clone().unwrap_or_default();
-    let payload = pc_login_payload(ctx, millis() / 1000);
-    ctx.first_launch_ms = Some(millis());
-    let enc = encrypt_params(ctx, &payload, "getlogininfo", true)?;
-    let encrypt_key = enc.enk.clone().ok_or_else(|| ZaloApiError::MissingParam("enk".into()))?;
-    let url = make_url(ctx, GET_LOGIN_INFO_URL, &enc.params, false)?;
-    let mut req3 = client.get(&url);
-    let ck3 = crate::webqr::cookie_header();
-    if !ck3.is_empty() {
-        req3 = req3.header("cookie", ck3);
+    let mut last_inner: Option<serde_json::Value> = None;
+    let mut ok_inner: Option<serde_json::Value> = None;
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(450 * attempt as u64)).await;
+        }
+        eprintln!(
+            "[login] 3c getLoginInfo attempt={} cookies={:?}",
+            attempt + 1,
+            crate::webqr::cookie_names()
+        );
+        // 3c. getLoginInfo with a fresh per-request key (same encryptParam shape as reqqr).
+        let payload = pc_login_payload(ctx, millis() / 1000);
+        ctx.first_launch_ms = Some(millis());
+        let enc = encrypt_params(ctx, &payload, "getlogininfo", true)?;
+        let encrypt_key = enc
+            .enk
+            .clone()
+            .ok_or_else(|| ZaloApiError::MissingParam("enk".into()))?;
+        let url = make_url(ctx, GET_LOGIN_INFO_URL, &enc.params, false)?;
+        let mut req3 = client.get(&url);
+        let ck3 = crate::webqr::cookie_header();
+        if !ck3.is_empty() {
+            req3 = req3.header("cookie", ck3);
+        }
+        let http3 = req3.send().await?;
+        crate::webqr::absorb_cookies(http3.headers());
+        let resp: serde_json::Value = http3
+            .json()
+            .await
+            .map_err(|e| ZaloApiError::Message(format!("getLoginInfo http: {e}")))?;
+        if resp.get("error_code").and_then(|c| c.as_i64()) != Some(0) {
+            return Err(ZaloApiError::Message(format!("getLoginInfo rejected: {resp}")));
+        }
+        let data_b64 = resp.get("data").and_then(|d| d.as_str()).ok_or_else(|| {
+            ZaloApiError::Message("getLoginInfo: missing data".into())
+        })?;
+        let inner: serde_json::Value =
+            serde_json::from_slice(&aes_cbc_decrypt_request_key(&encrypt_key, data_b64)?)?;
+        let inner_code = inner.get("error_code").and_then(|c| c.as_i64());
+        if inner_code == Some(0) {
+            ok_inner = Some(inner);
+            break;
+        }
+        last_inner = Some(inner);
+        if inner_code != Some(102) {
+            break;
+        }
     }
-    let http3 = req3.send().await?;
-    crate::webqr::absorb_cookies(http3.headers());
-    let resp: serde_json::Value = http3
-        .json()
-        .await
-        .map_err(|e| ZaloApiError::Message(format!("getLoginInfo http: {e}")))?;
-    if resp.get("error_code").and_then(|c| c.as_i64()) != Some(0) {
-        return Err(ZaloApiError::Message(format!("getLoginInfo rejected: {resp}")));
-    }
-    let data_b64 = resp.get("data").and_then(|d| d.as_str()).ok_or_else(|| {
-        ZaloApiError::Message("getLoginInfo: missing data".into())
-    })?;
-    let inner: serde_json::Value =
-        serde_json::from_slice(&aes_cbc_decrypt_request_key(&encrypt_key, data_b64)?)?;
-    if inner.get("error_code").and_then(|c| c.as_i64()) != Some(0) {
-        return Err(ZaloApiError::Message(format!("getLoginInfo inner: {inner}")));
-    }
+    let inner = match ok_inner {
+        Some(v) => v,
+        None => {
+            let err_v = last_inner.unwrap_or(serde_json::Value::Null);
+            return Err(ZaloApiError::Message(format!("getLoginInfo inner: {err_v}")));
+        }
+    };
     eprintln!("[login] getLoginInfo ok, inner keys={}", inner["data"].as_object().map(|o| o.len()).unwrap_or(0));
     let info = inner["data"].clone();
     let uid = json_uid_string(info.get("uid")).unwrap_or_default();
@@ -717,6 +791,40 @@ mod tests {
         assert!(matches!(
             expired_or(&json!({"error_code": 8, "error_message": "waiting"})),
             QrStatus::Waiting
+        ));
+    }
+
+    #[test]
+    fn ios_scan_payload_with_uid_still_waits_for_confirm_cookie() {
+        // Trên iOS, `chk_wait_scan` có thể trả kèm `uid` cùng `avatar`/`display_name`
+        // ngay lúc mới quét (trước khi bấm xác nhận & trước khi có cookie `zpw_sek`).
+        let ios_scan = json!({
+            "error_code": 0,
+            "data": {
+                "uid": "123456789",
+                "avatar": "https://s120-ava-talk.zadn.vn/a.jpg",
+                "display_name": "Nguyen Van A"
+            }
+        });
+        assert!(matches!(
+            classify_scan_response(&ios_scan, false),
+            QrStatus::Scanned { .. }
+        ));
+        assert!(matches!(
+            classify_scan_response(&ios_scan, true),
+            QrStatus::Scanned { .. }
+        ));
+
+        // Ngay cả khi không có avatar/name nhưng chưa có cookie `zpw_sek`, vẫn bắt buộc đi qua `poll_confirm`.
+        let uid_without_cookie = json!({"error_code": 0, "data": {"uid": "123456789"}});
+        assert!(matches!(
+            classify_scan_response(&uid_without_cookie, false),
+            QrStatus::Scanned { .. }
+        ));
+        // Chỉ chấp nhận early confirm khi đã thực sự có cookie `zpw_sek`.
+        assert!(matches!(
+            classify_scan_response(&uid_without_cookie, true),
+            QrStatus::Confirmed(_)
         ));
     }
 }
