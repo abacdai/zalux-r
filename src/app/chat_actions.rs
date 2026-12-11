@@ -914,12 +914,25 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
             cx.emit(AppEvent::FocusComposer);
         });
         if scroll_bottom {
-            mark_active_read_now(store, cx);
+            mark_active_read_now(store.clone(), cx);
+        }
+        let (sess_gen, supports_receipts) = {
+            let s = store.read(cx);
+            let ok = s
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| !t.oa && !t.cloud)
+                .unwrap_or(false);
+            (s.session_gen, ok)
+        };
+        if supports_receipts {
+            refresh_thread_receipts_bg(store, tid, sess_gen, cx);
         }
         return;
     }
 
-    let (sess_gen, seq, is_plain_friend, cleared_unread, show_info) = store.update(cx, |s, cx| {
+    let (sess_gen, seq, is_plain_friend, supports_receipts, cleared_unread, show_info) = store.update(cx, |s, cx| {
         // BẮT BUỘC (chuẩn Zalo): mở khoá hội thoại ẩn chỉ để XEM — rời sang hội thoại khác
         // là thu hồi ngay, muốn vào lại phải nhập đúng mật mã.
         if !s.unlocked_hidden.is_empty() {
@@ -1004,18 +1017,25 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
             cx.emit(AppEvent::ScrollChatBottom);
         }
 
-        let is_plain_friend = s
+        let (is_plain_friend, supports_receipts) = s
             .threads
             .iter()
             .find(|t| t.id == tid)
-            .map(|t| !t.group && !t.oa && !t.cloud)
-            .unwrap_or(false);
+            .map(|t| (!t.group && !t.oa && !t.cloud, !t.oa && !t.cloud))
+            .unwrap_or((false, false));
 
         let show_info = s.show_info;
         s.active = Some(tid.clone());
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
-        (s.session_gen, seq, is_plain_friend, cleared_unread, show_info)
+        (
+            s.session_gen,
+            seq,
+            is_plain_friend,
+            supports_receipts,
+            cleared_unread,
+            show_info,
+        )
     });
 
     if cleared_unread {
@@ -1030,6 +1050,10 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
     // Nếu sidebar Thông tin hội thoại đang mở sẵn, nạp luôn kho Ảnh/Video/Tệp/Nhắc hẹn cho hội thoại mới.
     if show_info {
         load_info_now(store.clone(), cx);
+    }
+
+    if supports_receipts {
+        refresh_thread_receipts_bg(store.clone(), tid.clone(), sess_gen, cx);
     }
 
     if is_plain_friend {
@@ -1055,6 +1079,85 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         })
         .detach();
     }
+}
+
+/// Làm mới ngầm trạng thái Đã nhận (1 tick) / Đã xem (2 tick) từ server khi mở hội thoại
+/// (giới hạn tần suất 20 giây/thread) để tin nhắn đi luôn hiện đúng 2 tick Đã xem kể cả khi
+/// đối phương đọc trong lúc ứng dụng tắt hoặc WS bỏ lỡ gói `seen`.
+fn refresh_thread_receipts_bg(
+    store: Entity<AppStore>,
+    tid: String,
+    sess_gen: u64,
+    cx: &mut App,
+) {
+    static LAST_POLL: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    let now = std::time::Instant::now();
+    if let Ok(mut map) = LAST_POLL.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if map
+            .get(&tid)
+            .is_some_and(|prev| now.duration_since(*prev) < std::time::Duration::from_secs(20))
+        {
+            return;
+        }
+        map.insert(tid.clone(), now);
+    }
+    let member_ids: Vec<String> = {
+        let s = store.read(cx);
+        s.group_info_cache
+            .get(&tid)
+            .map(|gi| {
+                gi.members
+                    .iter()
+                    .map(|m| m.uid.clone())
+                    .filter(|id| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
+        let entries = match spawn_bg(async move { api::get_msg_status(&tid_bg, &member_ids).await }).await {
+            Ok(Ok(e)) => e,
+            _ => return,
+        };
+        let max_seen = entries.iter().map(|e| e.seen_msg_id).max().unwrap_or(0);
+        let max_deliv = entries.iter().map(|e| e.deliver_msg_id).max().unwrap_or(0);
+        if max_seen <= 0 && max_deliv <= 0 {
+            return;
+        }
+        api::invalidate_thread_msg_cache(&tid);
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen || s.active.as_deref() != Some(tid.as_str())
+            {
+                return;
+            }
+            let mut changed = false;
+            for m in s.messages.iter_mut() {
+                if !m.mine {
+                    continue;
+                }
+                if let Ok(mid) = m.id.trim().parse::<i64>() {
+                    if mid > 0 {
+                        let seen = max_seen > 0 && mid <= max_seen;
+                        let deliv = seen || (max_deliv > 0 && mid <= max_deliv);
+                        if seen && !m.seen {
+                            m.seen = true;
+                            changed = true;
+                        }
+                        if deliv && !m.delivered {
+                            m.delivered = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                s.bump_messages_rev();
+                cx.notify();
+            }
+        });
+    })
+    .detach();
 }
 
 pub fn apply_loaded_messages(
@@ -2691,6 +2794,7 @@ pub fn react_to(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut App) {
             removed: code_owned.is_empty(),
         };
         if reaction::apply_reaction_active(Some(&tid), &mut s.messages, &ev) {
+            s.bump_messages_rev();
             if !s.has_newer {
                 api::update_thread_msg_cache(&tid, &s.messages);
             }
@@ -5293,6 +5397,7 @@ pub fn open_msg_detail(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                     let max_seen = entries.iter().map(|e| e.seen_msg_id).max().unwrap_or(0);
                     let max_deliv = entries.iter().map(|e| e.deliver_msg_id).max().unwrap_or(0);
                     if max_seen > 0 || max_deliv > 0 {
+                        let mut changed = false;
                         for m in s.messages.iter_mut() {
                             if !m.mine {
                                 continue;
@@ -5301,14 +5406,19 @@ pub fn open_msg_detail(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                                 if mid > 0 {
                                     let seen = max_seen > 0 && mid <= max_seen;
                                     let deliv = seen || (max_deliv > 0 && mid <= max_deliv);
-                                    if seen {
+                                    if seen && !m.seen {
                                         m.seen = true;
+                                        changed = true;
                                     }
-                                    if deliv {
+                                    if deliv && !m.delivered {
                                         m.delivered = true;
+                                        changed = true;
                                     }
                                 }
                             }
+                        }
+                        if changed {
+                            s.bump_messages_rev();
                         }
                     }
                     if let Some(cur) = s.msg_detail.as_ref() {

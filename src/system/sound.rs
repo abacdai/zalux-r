@@ -354,6 +354,84 @@ where
     candidates.iter().copied().find(|c| has(c))
 }
 
+/// Player hỗ trợ trực tiếp định dạng nén voice (`.aac`, `.m4a`, `.opus`, `.ogg`, `.amr`).
+/// Bỏ `pw-play` (libsndfile không giải mã AAC/M4A), `mpg123` (chỉ MP3) và không ưu tiên
+/// `gst-play-1.0` trước `ffplay`/`mpv` vì nhiều máy Linux thiếu `gst-libav`/AAC plugin.
+pub fn choose_voice_player<P>(has: P) -> Option<&'static str>
+where
+    P: Fn(&str) -> bool,
+{
+    let candidates: &[&str] = &["afplay", "ffplay", "mpv", "cvlc"];
+    candidates.iter().copied().find(|c| has(c))
+}
+
+/// Windows WinMM MCI (`winmm.dll`) chỉ giải mã ổn định `.wav` và `.mp3`;
+/// các định dạng voice Zalo (`.aac`, `.m4a`, `.ogg`, `.opus`, `.amr`) cần chuyển sang WAV PCM qua `ffmpeg`.
+pub fn is_mci_native_audio(file: &Path) -> bool {
+    file.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "wav" | "mp3"))
+        .unwrap_or(false)
+}
+
+/// File âm thanh nén kiểu VoiceMessage cần decoder có AAC/Opus (`ffplay`/`mpv`/`afplay` hoặc `ffmpeg` → WAV).
+pub fn is_compressed_voice_audio(file: &Path) -> bool {
+    file.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "aac" | "m4a" | "ogg" | "opus" | "amr" | "3gp" | "webm" | "flac"
+            )
+        })
+        .unwrap_or(false)
+}
+
+static VOICE_WAV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Chuyển mã file âm thanh (vd `.aac`/`.m4a` voice Zalo) sang WAV PCM 16-bit tạm qua `ffmpeg`
+/// để Windows WinMM MCI hoặc PipeWire/Pulse (`pw-play`/`paplay`/`aplay`) phát được 100% không phụ thuộc codec.
+pub fn transcode_audio_to_temp_wav(file: &Path) -> Result<PathBuf, String> {
+    let seq = VOICE_WAV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "zalux-voice-{}-{seq}.wav",
+        std::process::id()
+    ));
+    let mut cmd = std::process::Command::new(crate::app::video_player::resolve_media_bin("ffmpeg"));
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
+        .arg(file)
+        .args(["-vn", "-ar", "44100", "-ac", "1", "-f", "wav"])
+        .arg(&tmp)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("Không chạy được ffmpeg để phát tin nhắn thoại: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Không giải mã được âm thanh tin nhắn thoại".to_string()
+        } else {
+            format!("Lỗi giải mã âm thanh: {stderr}")
+        });
+    }
+    Ok(tmp)
+}
+
 /// Args của từng player (khớp theo binary do `choose_player` trả về).
 fn player_args(player: &str, file: &Path) -> Vec<String> {
     let path = file.display().to_string();
@@ -377,6 +455,8 @@ fn player_args(player: &str, file: &Path) -> Vec<String> {
 }
 
 static PREVIEW_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
+    std::sync::OnceLock::new();
+static PREVIEW_TMP_WAV: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
     std::sync::OnceLock::new();
 #[cfg(target_os = "windows")]
 static PREVIEW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -466,11 +546,26 @@ mod win_audio {
             });
     }
 
-    pub fn play_preview_async(file: std::path::PathBuf, gen: u64, gen_cell: &'static AtomicU64) {
+    pub fn play_preview_async(
+        file: std::path::PathBuf,
+        gen: u64,
+        gen_cell: &'static AtomicU64,
+        cleanup_after: bool,
+    ) {
         let _ = std::thread::Builder::new()
             .name("zalux-win-preview".into())
             .spawn(move || {
-                let _ = play_blocking_until(&file, || gen_cell.load(Ordering::SeqCst) == gen);
+                let ok = play_blocking_until(&file, || gen_cell.load(Ordering::SeqCst) == gen);
+                if !ok && !cleanup_after && gen_cell.load(Ordering::SeqCst) == gen {
+                    if let Ok(wav) = super::transcode_audio_to_temp_wav(&file) {
+                        let _ =
+                            play_blocking_until(&wav, || gen_cell.load(Ordering::SeqCst) == gen);
+                        let _ = std::fs::remove_file(&wav);
+                    }
+                }
+                if cleanup_after {
+                    let _ = std::fs::remove_file(&file);
+                }
             });
     }
 
@@ -490,12 +585,7 @@ mod win_audio {
 }
 
 #[allow(dead_code)]
-fn spawn_player(file: &Path) -> Option<std::process::Child> {
-    let is_wav = file
-        .extension()
-        .map(|e| e.eq_ignore_ascii_case("wav"))
-        .unwrap_or(false);
-    let player = choose_player(which, is_wav)?;
+fn spawn_player_with_name(player: &str, file: &Path) -> Option<std::process::Child> {
     let mut cmd = std::process::Command::new(player);
     #[cfg(target_os = "windows")]
     {
@@ -507,6 +597,16 @@ fn spawn_player(file: &Path) -> Option<std::process::Child> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     cmd.spawn().ok()
+}
+
+#[allow(dead_code)]
+fn spawn_player(file: &Path) -> Option<std::process::Child> {
+    let is_wav = file
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("wav"))
+        .unwrap_or(false);
+    let player = choose_player(which, is_wav)?;
+    spawn_player_with_name(player, file)
 }
 
 /// Dừng bản nghe thử đang phát (nếu có).
@@ -521,23 +621,81 @@ pub fn stop_preview() {
             let _ = c.wait();
         }
     }
+    if let Ok(mut g) = PREVIEW_TMP_WAV.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        if let Some(tmp) = g.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+/// Phát file âm thanh / tin nhắn thoại (nên gọi trên luồng nền vì có thể giải mã AAC/M4A qua `ffmpeg`).
+/// Trả về `Err` nếu không thể giải mã hoặc không có trình phát hợp lệ thay vì im lặng.
+pub fn play_preview_checked(file: &Path) -> Result<(), String> {
+    stop_preview();
+    #[cfg(target_os = "windows")]
+    {
+        let (target, cleanup) = if is_mci_native_audio(file) {
+            (file.to_path_buf(), false)
+        } else {
+            (transcode_audio_to_temp_wav(file)?, true)
+        };
+        let gen = PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        win_audio::play_preview_async(target, gen, &PREVIEW_GEN, cleanup);
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if is_compressed_voice_audio(file) {
+            if let Some(player) = choose_voice_player(which) {
+                if let Some(child) = spawn_player_with_name(player, file) {
+                    if let Ok(mut g) =
+                        PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock()
+                    {
+                        *g = Some(child);
+                    }
+                    return Ok(());
+                }
+            }
+            // Không có ffplay/mpv/afplay/cvlc → giải mã sang WAV PCM qua ffmpeg rồi phát bằng pw-play/paplay/aplay.
+            let wav = transcode_audio_to_temp_wav(file)?;
+            let Some(child) = spawn_player(&wav) else {
+                let _ = fs::remove_file(&wav);
+                return Err(
+                    "Không tìm thấy trình phát âm thanh (ffplay, mpv, pw-play hoặc paplay)".into(),
+                );
+            };
+            if let Ok(mut g) = PREVIEW_TMP_WAV.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+                *g = Some(wav);
+            }
+            if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+                *g = Some(child);
+            }
+            return Ok(());
+        }
+        if let Some(child) = spawn_player(file) {
+            if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+                *g = Some(child);
+            }
+            return Ok(());
+        }
+        let wav = transcode_audio_to_temp_wav(file)?;
+        let Some(child) = spawn_player(&wav) else {
+            let _ = fs::remove_file(&wav);
+            return Err("Không tìm thấy trình phát âm thanh trên hệ thống".into());
+        };
+        if let Ok(mut g) = PREVIEW_TMP_WAV.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+            *g = Some(wav);
+        }
+        if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+            *g = Some(child);
+        }
+        Ok(())
+    }
 }
 
 /// Nghe thử âm thanh trong Zalux Studio (tự ngắt bản đang phát trước đó).
 pub fn play_preview(file: &Path) {
-    stop_preview();
-    #[cfg(target_os = "windows")]
-    {
-        let gen = PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        win_audio::play_preview_async(file.to_path_buf(), gen, &PREVIEW_GEN);
-        return;
-    }
-    #[cfg(not(target_os = "windows"))]
-    if let Some(child) = spawn_player(file) {
-        if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-            *g = Some(child);
-        }
-    }
+    let _ = play_preview_checked(file);
 }
 
 /// Tìm file nhạc chuông đang chọn (hoặc ringtone-marimba mặc định / placeholder).
@@ -996,5 +1154,25 @@ mod tests {
         assert!(which_in_dirs(vec![dir.clone()], "ffplay", true));
         assert!(!which_in_dirs(vec![dir.clone()], "ffplay", false));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn voice_player_skips_pw_play_and_mci_flags_aac_for_transcode() {
+        // pw-play không giải mã được .aac/.m4a → không được chọn cho voice nén.
+        assert_eq!(choose_voice_player(|n| n == "pw-play" || n == "mpg123"), None);
+        assert_eq!(
+            choose_voice_player(|n| n == "pw-play" || n == "ffplay"),
+            Some("ffplay")
+        );
+        assert_eq!(
+            choose_voice_player(|n| n == "pw-play" || n == "mpv"),
+            Some("mpv")
+        );
+        assert!(is_compressed_voice_audio(Path::new("voice-123.aac")));
+        assert!(is_compressed_voice_audio(Path::new("voice-123.m4a")));
+        assert!(!is_compressed_voice_audio(Path::new("noti.wav")));
+        assert!(is_mci_native_audio(Path::new("noti.mp3")));
+        assert!(is_mci_native_audio(Path::new("noti.wav")));
+        assert!(!is_mci_native_audio(Path::new("voice-123.aac")));
     }
 }

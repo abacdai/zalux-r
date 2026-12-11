@@ -108,6 +108,59 @@ pub fn is_other_thread(t: &api::Thread) -> bool {
     t.archived
 }
 
+/// Chuẩn hoá chữ thường + bỏ dấu tiếng Việt cơ bản cho tìm kiếm tên hội thoại trên sidebar/modal.
+fn fold_vi_search(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| c.to_lowercase())
+        .map(|c| match c {
+            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+            | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
+            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ợ' | 'ở' | 'ỡ' => 'o',
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
+            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+            'đ' => 'd',
+            other => other,
+        })
+        .collect()
+}
+
+/// Kiểm tra một hội thoại có khớp từ khoá tìm kiếm không:
+/// - Khớp trực tiếp tên/tin cuối (có dấu hoặc không dấu tiếng Việt).
+/// - Với hội thoại Cloud (`th.cloud`), luôn khớp thêm các bí danh quen thuộc
+///   (`My Documents`, `My Document`, `Cloud của tôi`, `My Cloud`, `Truyền File`).
+pub fn thread_matches_search_query(th: &api::Thread, q_lower: &str, include_last: bool) -> bool {
+    if q_lower.is_empty() {
+        return true;
+    }
+    if th.name.to_lowercase().contains(q_lower)
+        || (include_last && th.last.to_lowercase().contains(q_lower))
+    {
+        return true;
+    }
+    let q_fold = fold_vi_search(q_lower);
+    if fold_vi_search(&th.name).contains(&q_fold)
+        || (include_last && fold_vi_search(&th.last).contains(&q_fold))
+    {
+        return true;
+    }
+    if th.cloud {
+        const CLOUD_ALIASES: &[&str] = &[
+            "my documents",
+            "my document",
+            "cloud cua toi",
+            "my cloud",
+            "truyen file",
+        ];
+        if CLOUD_ALIASES.iter().any(|a| a.contains(&q_fold)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Hội thoại có hoạt động thực sự để hiển thị trên danh sách Tin nhắn sidebar
 /// (không đổ hàng trăm bạn bè / nhóm chưa từng nhắn tin hay dòng ma `last == ""`).
 pub fn is_active_conversation(t: &api::Thread, active_id: Option<&str>) -> bool {
@@ -1853,9 +1906,7 @@ impl SidebarView {
 
         let matched_threads: Vec<&api::Thread> = if scope != 3 {
             all.iter()
-                .filter(|th| {
-                    th.name.to_lowercase().contains(&q) || th.last.to_lowercase().contains(&q)
-                })
+                .filter(|th| thread_matches_search_query(th, &q, true))
                 .filter(|th| match scope {
                     1 => !th.group,
                     2 => th.group,
@@ -5266,6 +5317,11 @@ mod tests {
             ..Default::default()
         };
         assert!(is_active_conversation(&cloud, None));
+        assert!(thread_matches_search_query(&cloud, "my document", true));
+        assert!(thread_matches_search_query(&cloud, "my documents", true));
+        assert!(thread_matches_search_query(&cloud, "cloud cua toi", true));
+        assert!(thread_matches_search_query(&cloud, "truyen file", true));
+        assert!(!thread_matches_search_query(&cloud, "nguyen van a", true));
     }
 
     #[test]

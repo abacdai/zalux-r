@@ -1744,13 +1744,33 @@ pub fn message_from_row(v: &Value) -> Message {
             }
         }
         "chat.voice" | "chat.voice.msg" => {
+            let params = match c.get("params") {
+                Some(Value::String(s)) => parse_jsonish(s),
+                Some(v @ Value::Object(_)) => v.clone(),
+                _ => Value::Null,
+            };
+            let v_url = [
+                str_of(&c, "href"),
+                str_of(&c, "voiceUrl"),
+                str_of(&c, "url"),
+                str_of(&params, "href"),
+                str_of(&params, "voiceUrl"),
+                str_of(&params, "url"),
+            ]
+            .into_iter()
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or_default();
+            let raw_dur = num_of(&c, "duration")
+                .max(num_of(&c, "length"))
+                .max(num_of(&params, "duration"))
+                .max(num_of(&params, "length"));
             attachment = Some(Attachment {
                 kind: "voice".into(),
-                url: str_of(&c, "href"),
+                url: v_url.clone(),
                 thumb: String::new(),
-                href: str_of(&c, "href"),
+                href: v_url,
                 title: text.clone(),
-                size: num_of(&c, "duration").max(num_of(&c, "length")),
+                size: raw_dur,
                 detail: String::new(),
             });
         }
@@ -2903,6 +2923,16 @@ pub fn get_msg_status_cached(tid: &str) -> Vec<MsgStatusEntry> {
 pub async fn get_msg_status(tid: &str, member_ids: &[String]) -> Result<Vec<MsgStatusEntry>, String> {
     let v = core().get_msg_status(tid, member_ids).await?;
     Ok(parse_status_entries(&v))
+}
+
+/// Đọc trạng thái cài đặt tài khoản Zalo `display_seen_status` trên máy chủ Zalo.
+pub async fn get_account_display_seen() -> Result<bool, String> {
+    core().get_account_display_seen().await
+}
+
+/// Bật/tắt cài đặt tài khoản Zalo `display_seen_status` (`1` = hiện, `0` = ẩn) trên máy chủ Zalo.
+pub async fn set_account_display_seen(show: bool) -> Result<(), String> {
+    core().set_account_display_seen(show).await
 }
 
 /// Phân loại danh sách người Đã xem, Đã nhận & Chưa xem cho một tin nhắn

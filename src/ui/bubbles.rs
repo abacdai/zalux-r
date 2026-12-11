@@ -294,15 +294,30 @@ fn as_i64(v: &Value, keys: &[&str]) -> i64 {
     0
 }
 
-/// Thời lượng voice (giây) đọc từ `duration|length|msgTime` trong content.
+/// Thời lượng voice (giây) đọc từ `duration|length|msgTime` trong content hoặc `params`.
 pub fn voice_duration(m: &api::Message) -> i64 {
+    let mut raw = m.attachment.as_ref().map(|a| a.size).unwrap_or(0);
     let t = m.raw.trim_start();
-    if !t.starts_with('{') {
-        return 0;
+    if raw <= 0 && t.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(&m.raw) {
+            raw = as_i64(&v, &["duration", "length", "msgTime", "voiceDuration"]);
+            if raw <= 0 {
+                if let Some(p) = v.get("params") {
+                    let pv = match p {
+                        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                        Value::Object(_) => p.clone(),
+                        _ => Value::Null,
+                    };
+                    raw = as_i64(&pv, &["duration", "length", "msgTime", "voiceDuration"]);
+                }
+            }
+        }
     }
-    match serde_json::from_str::<Value>(&m.raw) {
-        Ok(v) => as_i64(&v, &["duration", "length", "msgTime", "voiceDuration"]),
-        Err(_) => 0,
+    // Zalo có nơi trả duration theo mili-giây (> 600s vượt mức tối đa 5 phút của tin thoại).
+    if raw > 600 {
+        ((raw + 500) / 1000).max(1)
+    } else {
+        raw.max(0)
     }
 }
 
@@ -1569,7 +1584,7 @@ pub fn render_message_row(
                 );
             }
             if *mine {
-                footer = footer.child(render_tick(&msg, pal));
+                footer = footer.child(render_tick(&msg, *idx, pal, lang));
             }
 
             // Nền bong bóng (tin đến `pal.surface2`, tin đi `pal.mine`,
@@ -2249,9 +2264,28 @@ fn render_hover_toolbar(
 // Tick trạng thái gửi / nhận / xem
 // ---------------------------------------------------------------------------
 
-fn render_tick(m: &api::Message, pal: Palette) -> AnyElement {
-    if m.failed {
-        return div()
+fn render_tick(m: &api::Message, idx: usize, pal: Palette, lang: Lang) -> AnyElement {
+    let tip = if m.failed {
+        t(lang, "Gửi thất bại", "Failed to send")
+    } else if m.pending {
+        t(lang, "Đang gửi…", "Sending…")
+    } else if m.seen {
+        t(
+            lang,
+            "Đã xem · Chuột phải tin nhắn để xem chi tiết",
+            "Seen · Right-click message for details",
+        )
+    } else if m.delivered {
+        t(
+            lang,
+            "Đã nhận · Chuột phải tin nhắn để xem chi tiết",
+            "Delivered · Right-click message for details",
+        )
+    } else {
+        t(lang, "Đã gửi", "Sent")
+    };
+    let inner: AnyElement = if m.failed {
+        div()
             .px(px(4.0))
             .rounded_full()
             .bg(hexa(0xf05d67, 0.16))
@@ -2259,18 +2293,57 @@ fn render_tick(m: &api::Message, pal: Palette) -> AnyElement {
             .font_weight(FontWeight::BOLD)
             .text_color(pal.danger)
             .child("!")
-            .into_any_element();
-    }
-    if m.pending {
-        return icon(IconKind::Clock, 11.5, pal.faint);
-    }
-    if m.seen {
-        return icon(IconKind::CheckDouble, 12.5, pal.accent_fg);
-    }
-    if m.delivered {
-        return icon(IconKind::CheckDouble, 12.5, pal.faint);
-    }
-    icon(IconKind::Check, 12.0, pal.faint)
+            .into_any_element()
+    } else if m.pending {
+        icon(
+            IconKind::Clock,
+            11.5,
+            if pal.is_dark {
+                hexa(0xf0f5ff, 0.65)
+            } else {
+                pal.faint
+            },
+        )
+    } else if m.seen {
+        // 2 dấu tick xanh nổi bật = Đã xem; xem danh sách chi tiết qua menu chuột phải.
+        icon(
+            IconKind::CheckDouble,
+            12.5,
+            if pal.is_dark {
+                hex(0x93c5fd)
+            } else {
+                pal.accent_fg
+            },
+        )
+    } else if m.delivered {
+        // 1 dấu tick rõ = Đã nhận (khác biệt rõ với 2 tick Đã xem).
+        icon(
+            IconKind::Check,
+            12.0,
+            if pal.is_dark {
+                hexa(0xf0f5ff, 0.85)
+            } else {
+                pal.muted
+            },
+        )
+    } else {
+        icon(
+            IconKind::Check,
+            12.0,
+            if pal.is_dark {
+                hexa(0xf0f5ff, 0.52)
+            } else {
+                pal.faint
+            },
+        )
+    };
+    div()
+        .id(ElementId::Name(SharedString::from(format!("tick-{idx}"))))
+        .flex()
+        .items_center()
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(inner)
+        .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -3817,7 +3890,26 @@ fn render_voice_bubble(
                                         return;
                                     }
                                     let p = PathBuf::from(path);
-                                    system::sound::play_preview(&p);
+                                    let play_res = spawn_bg(async move {
+                                        tokio::task::spawn_blocking(move || {
+                                            system::sound::play_preview_checked(&p)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(e.to_string()))
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(e.to_string()));
+                                    if let Err(err) = play_res {
+                                        st_bg.update(cx, |s, cx| {
+                                            if s.playing_voice_url.as_deref()
+                                                == Some(u_timer.as_str())
+                                            {
+                                                s.playing_voice_url = None;
+                                            }
+                                            s.show_toast(err, true, cx);
+                                        });
+                                        return;
+                                    }
                                     cx.background_executor()
                                         .timer(std::time::Duration::from_secs(dur_secs + 1))
                                         .await;
@@ -5827,6 +5919,84 @@ fn escape_html_plain(s: &str) -> String {
     out
 }
 
+fn escape_html_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Dựng HTML cho tin nhắn chứa `@mention` (không có sprite emoji Zalo nội tuyến) để render bằng
+/// `TextView::html(...).selectable(true)` — người dùng có thể rê chuột bôi đen chọn bất kỳ đoạn
+/// văn bản nào kể cả xuyên qua `@tag`, đồng thời bấm `@tag` vẫn mở thẻ thành viên và bấm URL vẫn mở ngoài.
+fn build_mention_rich_html(
+    segs: &[MentionSegment],
+    member_index: &api::GroupMemberIndex,
+) -> (String, std::collections::HashMap<String, api::GroupMember>) {
+    let mut html = String::with_capacity(256);
+    let mut mention_targets = std::collections::HashMap::new();
+    for seg in segs {
+        match seg {
+            MentionSegment::Text(t) => {
+                for (li, line) in t.split('\n').enumerate() {
+                    if li > 0 {
+                        html.push_str("<br>");
+                    }
+                    for piece in split_urls(line) {
+                        match piece {
+                            TextLinkPart::Plain(p) => html.push_str(&escape_html_plain(p)),
+                            TextLinkPart::Url(u) => {
+                                html.push_str("<a href=\"");
+                                html.push_str(&escape_html_attr(u));
+                                html.push_str("\">");
+                                html.push_str(&escape_html_plain(u));
+                                html.push_str("</a>");
+                            }
+                        }
+                    }
+                }
+            }
+            MentionSegment::Mention {
+                text: label,
+                uid,
+                is_all,
+            } => {
+                let clickable = !*is_all && !uid.is_empty() && uid != "-1";
+                if clickable {
+                    let href = format!("zalux-mention://{uid}");
+                    let member = member_index
+                        .resolve(uid, label.trim_start_matches('@'))
+                        .cloned()
+                        .unwrap_or_else(|| api::GroupMember {
+                            uid: uid.clone(),
+                            name: label.trim_start_matches('@').to_string(),
+                            ..Default::default()
+                        });
+                    mention_targets.insert(href.clone(), member);
+                    html.push_str("<a href=\"");
+                    html.push_str(&escape_html_attr(&href));
+                    html.push_str("\"><b>");
+                    html.push_str(&escape_html_plain(label));
+                    html.push_str("</b></a>");
+                } else {
+                    html.push_str("<b>");
+                    html.push_str(&escape_html_plain(label));
+                    html.push_str("</b>");
+                }
+            }
+        }
+    }
+    (html, mention_targets)
+}
+
 /// Tách URL dài không khoảng trắng (vd. GitLab MR / Google Docs) thành các đoạn nhỏ theo `/`, `-`, `?`, `&`
 /// hoặc tối đa 28 ký tự để `flex_wrap` xuống dòng gọn bên trong bong bóng, không tràn ngang.
 fn split_url_wrap_chunks(url: &str) -> Vec<&str> {
@@ -6156,6 +6326,43 @@ fn render_mention_rich_text(
     let emoji_px = (font_px * 1.24).round().clamp(16.0, 24.0);
     let line_h = px((font_px * 1.35).round());
 
+    // Nhánh chuẩn (#19): khi tin nhắn có `@mention` nhưng không chứa sprite emoji Zalo nội tuyến,
+    // render trọn gói qua `TextView::html(...).selectable(true)` để bôi đen & `Ctrl+C` được bất kỳ
+    // đoạn văn bản nào trong tin nhắn (kể cả trên cùng dòng với `@tag` và xuyên nhiều dòng),
+    // đồng thời bấm `@tag` vẫn mở thẻ thành viên và bấm URL vẫn mở trình duyệt ngoài.
+    let has_inline_emoji = api::tokenize_emoji(text)
+        .iter()
+        .any(|p| matches!(p, api::EmojiPart::Emoji { .. }));
+    if !has_inline_emoji {
+        let (html, mention_targets) = build_mention_rich_html(&segs, member_index);
+        let fit_w = text
+            .split('\n')
+            .map(|line| estimate_plain_line_px(line, font_px, max_inner_w))
+            .fold(44.0f32, f32::max);
+        let st_click = store.clone();
+        let tv_id = ElementId::Name(SharedString::from(format!("mtn-tv-{msg_idx}-{seed:x}")));
+        return div()
+            .w(px(fit_w))
+            .max_w(px(max_inner_w))
+            .min_w(px(0.0))
+            .child(
+                TextView::html(tv_id, html)
+                    .selectable(true)
+                    .text_size(px(font_px))
+                    .line_height(line_h)
+                    .text_color(color)
+                    .on_link_click(move |href, _ev, _win, cx| {
+                        let target = href.as_ref();
+                        if let Some(member) = mention_targets.get(target) {
+                            social_actions::open_person_card(st_click.clone(), member.clone(), cx);
+                        } else if target.starts_with("http://") || target.starts_with("https://") {
+                            crate::app::open_external(target);
+                        }
+                    }),
+            )
+            .into_any_element();
+    }
+
     let mut col = div()
         .max_w(px(max_inner_w))
         .min_w(px(0.0))
@@ -6186,6 +6393,7 @@ fn render_mention_rich_text(
     let mut line_idx = 0usize;
     let mut tok_idx = 0usize;
 
+    let segs_len = segs.len();
     for (si, seg) in segs.into_iter().enumerate() {
         match seg {
             MentionSegment::Text(t) => {
@@ -6208,7 +6416,9 @@ fn render_mention_rich_text(
                             .iter()
                             .any(|p| matches!(p, api::EmojiPart::Emoji { .. }));
                         let has_url = piece.contains("http://") || piece.contains("https://");
-                        if pi > 0 && pi + 1 < parts.len() && !has_emo && !has_url {
+                        let is_standalone_line =
+                            pi > 0 && (pi + 1 < parts.len() || si + 1 == segs_len);
+                        if is_standalone_line && !has_emo && !has_url {
                             let lid = ElementId::Name(SharedString::from(format!(
                                 "mtn-sel-{seed:x}-{si}-{pi}"
                             )));
@@ -6390,5 +6600,31 @@ mod tests {
         assert_eq!(q.owner_id, "100001");
         assert_eq!(q.msg_id, "m99");
         assert!(!q.msg.is_empty());
+    }
+
+    #[test]
+    fn build_mention_rich_html_escapes_text_and_builds_clickable_mention_links() {
+        let segs = vec![
+            MentionSegment::Text("Chào ".into()),
+            MentionSegment::Mention {
+                text: "@Nguyễn An".into(),
+                uid: "1001".into(),
+                is_all: false,
+            },
+            MentionSegment::Text(" xem <link> https://example.com/a?x=1&y=2\nDòng 2 ".into()),
+            MentionSegment::Mention {
+                text: "@All".into(),
+                uid: "-1".into(),
+                is_all: true,
+            },
+        ];
+        let (html, targets) = build_mention_rich_html(&segs, &api::GroupMemberIndex::default());
+        assert!(html.contains("<a href=\"zalux-mention://1001\"><b>@Nguyễn An</b></a>"));
+        assert!(html.contains("&lt;link&gt;"));
+        assert!(html.contains("<a href=\"https://example.com/a?x=1&amp;y=2\">https://example.com/a?x=1&amp;y=2</a>"));
+        assert!(html.contains("<br>Dòng 2 "));
+        assert!(html.contains("<b>@All</b>"));
+        assert_eq!(targets.get("zalux-mention://1001").unwrap().uid, "1001");
+        assert!(!targets.contains_key("zalux-mention://-1"));
     }
 }

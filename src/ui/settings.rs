@@ -667,6 +667,10 @@ pub struct SettingsModalView {
     release_diff_only: bool,
     selected_release_tag: Option<String>,
     font_dropdown_open: bool,
+    account_display_seen: Option<bool>,
+    account_seen_loading: bool,
+    account_seen_saving: bool,
+    account_seen_loaded_gen: u64,
     last_lang: Lang,
     _subs: Vec<Subscription>,
 }
@@ -747,9 +751,134 @@ impl SettingsModalView {
             release_diff_only: true,
             selected_release_tag: None,
             font_dropdown_open: false,
+            account_display_seen: None,
+            account_seen_loading: false,
+            account_seen_saving: false,
+            account_seen_loaded_gen: 0,
             last_lang: lang,
             _subs: subs,
         }
+    }
+
+    fn load_account_display_seen(&mut self, force: bool, cx: &mut Context<Self>) {
+        let (logged_in, sess_gen) = {
+            let s = self.store.read(cx);
+            (s.logged_in, s.session_gen)
+        };
+        if !logged_in {
+            self.account_display_seen = None;
+            self.account_seen_loading = false;
+            return;
+        }
+        if self.account_seen_loading || (!force && self.account_seen_loaded_gen == sess_gen) {
+            return;
+        }
+        self.account_seen_loading = true;
+        cx.notify();
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            let res = crate::app::spawn_bg(async move { crate::api::get_account_display_seen().await })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update(cx, |view, cx| {
+                let valid = {
+                    let s = store.read(cx);
+                    s.logged_in && s.session_gen == sess_gen
+                };
+                view.account_seen_loading = false;
+                if valid {
+                    view.account_seen_loaded_gen = sess_gen;
+                    if let Ok(val) = res {
+                        view.account_display_seen = Some(val);
+                        apply_shell_patch(
+                            &store,
+                            json!({ "account_display_seen": val }),
+                            None,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_account_display_seen(&mut self, next: bool, cx: &mut Context<Self>) {
+        let (logged_in, sess_gen, lang) = {
+            let s = self.store.read(cx);
+            (s.logged_in, s.session_gen, s.lang())
+        };
+        if !logged_in || self.account_seen_saving {
+            return;
+        }
+        let prev = self.account_display_seen;
+        self.account_display_seen = Some(next);
+        self.account_seen_saving = true;
+        apply_shell_patch(
+            &self.store,
+            json!({ "account_display_seen": next }),
+            None,
+            cx,
+        );
+        cx.notify();
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            let res = crate::app::spawn_bg(async move {
+                crate::api::set_account_display_seen(next).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update(cx, |view, cx| {
+                view.account_seen_saving = false;
+                let valid = {
+                    let s = store.read(cx);
+                    s.logged_in && s.session_gen == sess_gen
+                };
+                if !valid {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        view.account_display_seen = Some(next);
+                        view.account_seen_loaded_gen = sess_gen;
+                        store.update(cx, |s, cx| {
+                            let msg = if next {
+                                t(
+                                    lang,
+                                    "Đã bật hiển thị trạng thái \"Đã xem\" trên tài khoản Zalo",
+                                    "Enabled \"Seen\" status on your Zalo account",
+                                )
+                            } else {
+                                t(
+                                    lang,
+                                    "Đã tắt hiển thị trạng thái \"Đã xem\" trên tài khoản Zalo",
+                                    "Disabled \"Seen\" status on your Zalo account",
+                                )
+                            };
+                            s.show_toast(msg, false, cx);
+                        });
+                    }
+                    Err(err) => {
+                        view.account_display_seen = prev;
+                        if let Some(prev_val) = prev {
+                            apply_shell_patch(
+                                &store,
+                                json!({ "account_display_seen": prev_val }),
+                                None,
+                                cx,
+                            );
+                        }
+                        store.update(cx, |s, cx| {
+                            s.show_toast(err, true, cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -777,6 +906,9 @@ impl SettingsModalView {
         self.tab = tab;
         if tab == SettingsTab::System {
             updater_actions::load_releases_history(self.store.clone(), false, cx);
+        }
+        if tab == SettingsTab::Privacy {
+            self.load_account_display_seen(false, cx);
         }
         cx.notify();
     }
@@ -1607,7 +1739,7 @@ impl SettingsModalView {
         cfg: &window_state::ShellSettings,
         _hidden_pin_count: usize,
         pal: Palette,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = cfg.privacy_count();
         let status_text = if count > 0 {
@@ -1723,11 +1855,34 @@ impl SettingsModalView {
                             .text_color(pal.text2)
                             .child(t(
                                 lang,
-                                "Các tuỳ chọn này chỉ áp dụng cho Zalux trên máy tính, không đổi cài đặt Zalo điện thoại.",
-                                "These shields apply locally inside Zalux on desktop without modifying your Zalo mobile settings.",
+                                "Các tuỳ chọn trên chỉ áp dụng cục bộ trong Zalux trên máy tính, không đổi cài đặt Zalo điện thoại.",
+                                "The shields above apply locally inside Zalux on desktop without modifying your Zalo mobile settings.",
                             )),
                     ),
             )
+            // Cài đặt đồng bộ trạng thái Đã xem trên tài khoản (mặc định bật, lưu local)
+            .child({
+                let view_toggle = cx.entity();
+                let acct_seen_on = self.account_display_seen.unwrap_or(cfg.account_display_seen);
+                toggle_row(
+                    "set-account-display-seen",
+                    IconKind::CheckDouble,
+                    t(lang, "Hiển thị trạng thái \"Đã xem\"", "Show \"Seen\" status"),
+                    t(
+                        lang,
+                        "Để đồng bộ trạng thái đã xem với đối phương",
+                        "Sync read status with the other person",
+                    ),
+                    acct_seen_on,
+                    self.account_seen_saving,
+                    pal,
+                    move |v, _window, cx| {
+                        view_toggle.update(cx, |this, cx| {
+                            this.toggle_account_display_seen(v, cx);
+                        });
+                    },
+                )
+            })
             // Privacy status strip (matches .za-status-strip)
             .child(
                 div()
@@ -3681,6 +3836,9 @@ impl Render for SettingsModalView {
             }
             if self.tab == SettingsTab::System {
                 updater_actions::load_releases_history(self.store.clone(), false, cx);
+            }
+            if self.tab == SettingsTab::Privacy {
+                self.load_account_display_seen(false, cx);
             }
         }
         if self.last_lang != lang {

@@ -398,7 +398,7 @@ impl Drop for VideoPlayer {
     }
 }
 
-fn resolve_media_bin(name: &str) -> PathBuf {
+pub(crate) fn resolve_media_bin(name: &str) -> PathBuf {
     zalo_app::resolve_media_tool(name)
 }
 

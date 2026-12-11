@@ -415,7 +415,12 @@ impl ChatPaneView {
             let lid = s
                 .messages
                 .last()
-                .map(|m| format!("{}:{}:{}:{}:{}", m.id, m.cli_id, m.ts, m.kind, m.pending))
+                .map(|m| {
+                    format!(
+                        "{}:{}:{}:{}:{}:{}:{}",
+                        m.id, m.cli_id, m.ts, m.kind, m.pending, m.delivered, m.seen
+                    )
+                })
                 .unwrap_or_default();
             (lid, s.messages_rev)
         };

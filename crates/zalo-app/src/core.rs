@@ -458,11 +458,12 @@ impl AppCore {
         let req_id = format!("old_react_{cmd}_{now_ms}");
         // `WsConnection::send_cmd` đã tự gắn 4-byte binary header `[1, cmd_lo, cmd_hi, sub]`,
         // nên body gửi vào `ws_out` bắt buộc phải là JSON phẳng.
-        // Lần kéo đầu tiên của hàng đợi phản hồi cảm xúc dùng `lastId: 1` (số nguyên 1).
+        // Lần kéo đầu tiên của hàng đợi phản hồi cảm xúc `610/611` dùng `lastId: null`
+        // để máy chủ trả đủ loạt cảm xúc gần nhất rồi phân trang lùi về.
         let body = serde_json::json!({
             "first": true,
             "reqId": req_id,
-            "lastId": 1,
+            "lastId": serde_json::Value::Null,
             "preIds": [],
         })
         .to_string();
@@ -835,7 +836,7 @@ mod tests {
         assert_eq!((cmd, sub), (610, 1));
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["first"], true);
-        assert_eq!(v["lastId"], 1);
+        assert!(v["lastId"].is_null());
         assert_eq!(v["preIds"], serde_json::json!([]));
         assert!(
             v["reqId"]

@@ -421,6 +421,14 @@ impl AppCore {
                     }
                 }
 
+                // 1b) Lưu ngay `send2me_id` (Cloud của tôi / My Documents) nếu `getLoginInfo` trả về
+                // để tài khoản mới vẫn thấy hội thoại Cloud ngay cả khi `getAllFriends` không trả My Documents.
+                if let Some(s2m) = extract_send2me_id(&sess.raw_login_info) {
+                    self.db.set_setting("send2me_id", &s2m);
+                    self.db
+                        .remember_conversation(&s2m, "Cloud của tôi", "", "cloud");
+                }
+
                 // 2) Phát hiện tuỳ chọn tick đồng bộ từ điện thoại (hoặc DB tài khoản mới chưa đồng bộ).
                 let sync_intent = qr::detect_mobile_sync_intent(&confirm_data, &sess.raw_login_info);
                 let fresh_db = self.db.setting("initial_sync_done").is_none()
@@ -962,4 +970,44 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn extract_send2me_id_reads_root_data_and_extra_variants() {
+        assert_eq!(
+            extract_send2me_id(&json!({"send2me_id": "24000001"})).as_deref(),
+            Some("24000001")
+        );
+        assert_eq!(
+            extract_send2me_id(&json!({"data": {"send2me_id": 24000002}})).as_deref(),
+            Some("24000002")
+        );
+        assert_eq!(
+            extract_send2me_id(&json!({"data": {"extra": {"send2me_id": "24000003"}}})).as_deref(),
+            Some("24000003")
+        );
+        assert_eq!(extract_send2me_id(&json!({"send2me_id": "0"})), None);
+    }
+}
+
+/// Trích `send2me_id` (UID hội thoại Cloud của tôi / My Documents) từ payload `getLoginInfo`.
+pub(crate) fn extract_send2me_id(raw_login_info: &Value) -> Option<String> {
+    let candidates = [
+        raw_login_info.get("send2me_id"),
+        raw_login_info.get("send2meId"),
+        raw_login_info.pointer("/data/send2me_id"),
+        raw_login_info.pointer("/data/send2meId"),
+        raw_login_info.pointer("/extra/send2me_id"),
+        raw_login_info.pointer("/data/extra/send2me_id"),
+    ];
+    for val in candidates.into_iter().flatten() {
+        let s = match val {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        if !s.is_empty() && s != "0" {
+            return Some(s);
+        }
+    }
+    None
 }

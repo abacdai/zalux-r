@@ -680,6 +680,39 @@ impl AppCore {
             &names,
             &group_ids,
         );
+        // Đảm bảo hội thoại Cloud của tôi / My Documents luôn hiện trong danh sách nếu đã biết `send2me_id`
+        // (từ `getLoginInfo` hoặc lần đồng bộ trước), kể cả khi tài khoản chưa gửi tin Cloud nào.
+        if !out
+            .iter()
+            .any(|t| t.get("cloud").and_then(Value::as_bool).unwrap_or(false))
+        {
+            if let Some(cloud_id) = self.send2me_id() {
+                if let Some(existing) = out
+                    .iter_mut()
+                    .find(|t| t.get("id").and_then(Value::as_str) == Some(cloud_id.as_str()))
+                {
+                    existing["cloud"] = json!(true);
+                    existing["isFriend"] = json!(false);
+                    existing["oa"] = json!(false);
+                } else {
+                    self.db
+                        .remember_conversation(&cloud_id, "Cloud của tôi", "", "cloud");
+                    out.push(json!({
+                        "id": cloud_id,
+                        "name": "Cloud của tôi",
+                        "avatar": "",
+                        "group": false,
+                        "oa": false,
+                        "cloud": true,
+                        "isFriend": false,
+                        "last": "",
+                        "lastTs": 0,
+                        "unread": 0,
+                        "derived": true,
+                    }));
+                }
+            }
+        }
         if !server_muted.is_empty() {
             for t in out.iter_mut() {
                 let id = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
@@ -1762,7 +1795,7 @@ impl AppCore {
             )
         };
 
-        let resp = zalo_core::api::pc_post(
+        let mut resp = zalo_core::api::pc_post(
             &ctx,
             &parts.secret,
             &host,
@@ -1774,61 +1807,39 @@ impl AppCore {
         .map_err(|e| e.to_string())?;
 
         let now = now_millis();
-        // Server thường bọc `data` là chuỗi JSON (hoặc object trực tiếp) — tự bóc nhiều tầng.
-        let mut root_val = resp.clone();
-        if let Some(d) = resp.get("data") {
-            let parsed = match d {
-                Value::String(s) => serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::Null),
-                other => other.clone(),
-            };
-            if let Some(inner_d) = parsed.get("data") {
-                let inner_parsed = match inner_d {
-                    Value::String(s) => serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::Null),
-                    other => other.clone(),
-                };
-                if inner_parsed.is_object() {
-                    root_val = inner_parsed;
-                } else if parsed.is_object() {
-                    root_val = parsed;
+        let mut parsed_entries = parse_status_msg_entries(&resp, tid, &me_uid);
+        // Với 1-1: nếu payload chỉ gửi `[{tId}]` trả rỗng, thử thêm dạng `[{tId, ids: [tid]}]`
+        // (một số cụm server chat yêu cầu `ids` rõ ràng tương tự group).
+        if !is_group && parsed_entries.is_empty() {
+            if let Ok(resp2) = zalo_core::api::pc_post(
+                &ctx,
+                &parts.secret,
+                &host,
+                path,
+                &json!({ "param": json!({ "data": [{ "tId": tid, "ids": [tid] }] }).to_string() }),
+                Some(&parts.cookies),
+            )
+            .await
+            {
+                let entries2 = parse_status_msg_entries(&resp2, tid, &me_uid);
+                if !entries2.is_empty() {
+                    parsed_entries = entries2;
+                    resp = resp2;
                 }
-            } else if parsed.is_object() {
-                root_val = parsed;
             }
         }
-        let infos = root_val
-            .get("statusInfos")
-            .or_else(|| root_val.pointer("/data/statusInfos"))
-            .or_else(|| resp.pointer("/data/statusInfos"))
-            .or_else(|| resp.get("statusInfos"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        if std::env::var_os("ZALUX_WS_DEBUG").is_some_and(|v| v == "1") {
+            let preview: String = resp.to_string().chars().take(320).collect();
+            eprintln!(
+                "[chat] getStatusMsg({tid}, group={is_group}) entries={parsed_entries:?} raw={preview}"
+            );
+        }
         let mut unknown_uids: Vec<String> = Vec::new();
-        for info in &infos {
-            let Some(arr) = info.get("ids").and_then(Value::as_array) else {
-                continue;
-            };
-            for item in arr {
-                let uid = item
-                    .get("id")
-                    .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_i64().map(|n| n.to_string())))
-                    .unwrap_or_default();
-                if uid.is_empty() || uid == "0" || uid == me_uid {
-                    continue;
-                }
-                let seen_id = item
-                    .get("seen")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
-                    .unwrap_or(0);
-                let deliv_id = item
-                    .get("deliver")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
-                    .unwrap_or(0);
-                self.db.upsert_msg_status(tid, &uid, seen_id, deliv_id, now);
-                let (name, _) = self.db.lookup_user_meta(&uid);
-                if name.trim().is_empty() && !unknown_uids.contains(&uid) {
-                    unknown_uids.push(uid);
-                }
+        for (uid, seen_id, deliv_id) in parsed_entries {
+            self.db.upsert_msg_status(tid, &uid, seen_id, deliv_id, now);
+            let (name, _) = self.db.lookup_user_meta(&uid);
+            if name.trim().is_empty() && !unknown_uids.contains(&uid) {
+                unknown_uids.push(uid);
             }
         }
         // Làm giàu tên + avatar cho các UID chưa có trong DB local (không thêm vào bảng conversations).
@@ -1905,6 +1916,56 @@ impl AppCore {
         }
         out["source"] = json!("server");
         Ok(out)
+    }
+
+    /// Đọc trạng thái cài đặt tài khoản Zalo `display_seen_status` từ máy chủ
+    /// (`GET https://wpa.chat.zalo.me/api/setting/me`).
+    pub async fn get_account_display_seen(&self) -> Result<bool, String> {
+        let parts = self.session_parts()?;
+        let mut ctx: Context = parts.ctx;
+        ctx.api_type = PC_API_TYPE;
+        ctx.api_version = PC_API_VERSION;
+        let resp = zalo_core::api::pc_get_with_cookies(
+            &ctx,
+            &parts.secret,
+            "https://wpa.chat.zalo.me",
+            "/api/setting/me",
+            &json!({}),
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        parse_display_seen_status(&resp)
+            .ok_or_else(|| "Không đọc được display_seen_status từ máy chủ Zalo".to_string())
+    }
+
+    /// Bật/tắt cài đặt tài khoản Zalo `display_seen_status` trên máy chủ
+    /// (`GET https://wpa.chat.zalo.me/api/setting/update`, `1` = hiện, `0` = ẩn).
+    pub async fn set_account_display_seen(&self, show: bool) -> Result<(), String> {
+        let parts = self.session_parts()?;
+        let mut ctx: Context = parts.ctx;
+        ctx.api_type = PC_API_TYPE;
+        ctx.api_version = PC_API_VERSION;
+        let val = if show { 1 } else { 0 };
+        let resp = zalo_core::api::pc_get_with_cookies(
+            &ctx,
+            &parts.secret,
+            "https://wpa.chat.zalo.me",
+            "/api/setting/update",
+            &json!({ "display_seen_status": val }),
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let err_code = resp.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+        if err_code != 0 {
+            let msg = resp
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("Không cập nhật được cài đặt tài khoản Zalo");
+            return Err(format!("Zalo error {err_code}: {msg}"));
+        }
+        Ok(())
     }
 
     /// Đồng bộ mốc tin cuối chính mình đã đọc từ các thiết bị khác
@@ -6552,19 +6613,183 @@ fn clean_sdob(raw: &str, dob: Option<i64>) -> String {
     }
 }
 
-/// Nhận diện hội thoại Cloud của tôi / Truyền File hệ thống (`send2me_id`,
-/// `displayName == "My Documents"`, `zaloName == "Truyền File"`, `username == "t_m7e0gb8n8z"`).
+/// Đọc cờ `display_seen_status` (`0|1` hoặc `bool`) từ phản hồi `GET /api/setting/me`.
+pub(crate) fn parse_display_seen_status(resp: &Value) -> Option<bool> {
+    let unwrap_json = |v: &Value| -> Value {
+        match v {
+            Value::String(s) => serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::Null),
+            other => other.clone(),
+        }
+    };
+    let mut roots = vec![resp.clone()];
+    if let Some(d) = resp.get("data") {
+        let p = unwrap_json(d);
+        if let Some(s) = p.get("setting") {
+            roots.push(unwrap_json(s));
+        }
+        if let Some(d2) = p.get("data") {
+            let p2 = unwrap_json(d2);
+            if let Some(s2) = p2.get("setting") {
+                roots.push(unwrap_json(s2));
+            }
+            roots.push(p2);
+        }
+        roots.push(p);
+    }
+    if let Some(s) = resp.get("setting") {
+        roots.push(unwrap_json(s));
+    }
+    for r in roots {
+        if let Some(v) = r.get("display_seen_status") {
+            if let Some(b) = v.as_bool() {
+                return Some(b);
+            }
+            if let Some(n) = v.as_i64() {
+                return Some(n != 0);
+            }
+            if let Some(s) = v.as_str() {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" => return Some(true),
+                    "0" | "false" => return Some(false),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Phân tích phản hồi `getStatusMsg` (1-1 và nhóm) hỗ trợ cả dạng có mảng con `ids[]`
+/// lẫn dạng 1-1 phẳng `{tId, seen, deliver}` / `{seenMsgId, deliverMsgId}` trực tiếp trên `statusInfos[]` hoặc `data`.
+pub(crate) fn parse_status_msg_entries(
+    resp: &Value,
+    tid: &str,
+    me_uid: &str,
+) -> Vec<(String, i64, i64)> {
+    let unwrap_json = |v: &Value| -> Value {
+        match v {
+            Value::String(s) => serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::Null),
+            other => other.clone(),
+        }
+    };
+    let mut root_val = resp.clone();
+    if let Some(d) = resp.get("data") {
+        let parsed = unwrap_json(d);
+        if let Some(inner_d) = parsed.get("data") {
+            let inner_parsed = unwrap_json(inner_d);
+            if inner_parsed.is_object() || inner_parsed.is_array() {
+                root_val = inner_parsed;
+            } else if parsed.is_object() || parsed.is_array() {
+                root_val = parsed;
+            }
+        } else if parsed.is_object() || parsed.is_array() {
+            root_val = parsed;
+        }
+    }
+
+    let read_i64 = |obj: &Value, keys: &[&str]| -> i64 {
+        for k in keys {
+            if let Some(v) = obj.get(*k) {
+                let n = v
+                    .as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    .unwrap_or(0);
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+        0
+    };
+    let read_uid = |obj: &Value, keys: &[&str]| -> String {
+        for k in keys {
+            if let Some(v) = obj.get(*k) {
+                let s = v
+                    .as_str()
+                    .map(|x| x.trim().to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    .unwrap_or_default();
+                if !s.is_empty() && s != "0" && s != me_uid {
+                    return s;
+                }
+            }
+        }
+        String::new()
+    };
+
+    let mut out: Vec<(String, i64, i64)> = Vec::new();
+    let push_item = |out: &mut Vec<(String, i64, i64)>, item: &Value, fallback_uid: &str| {
+        let seen_id = read_i64(item, &["seen", "seenMsgId", "lastSeenMsgId", "seen_msg_id"]);
+        let deliv_id = read_i64(
+            item,
+            &["deliver", "deliverMsgId", "delivered", "lastDeliverMsgId", "deliver_msg_id"],
+        );
+        if seen_id <= 0 && deliv_id <= 0 {
+            return;
+        }
+        let mut uid = read_uid(item, &["id", "uid", "userId", "idTo", "tId"]);
+        if uid.is_empty() && !fallback_uid.is_empty() && fallback_uid != "0" && fallback_uid != me_uid
+        {
+            uid = fallback_uid.to_string();
+        }
+        if !uid.is_empty() && uid != "0" && uid != me_uid {
+            out.push((uid, seen_id, deliv_id));
+        }
+    };
+
+    let infos = root_val
+        .get("statusInfos")
+        .or_else(|| root_val.pointer("/data/statusInfos"))
+        .or_else(|| resp.pointer("/data/statusInfos"))
+        .or_else(|| resp.get("statusInfos"))
+        .and_then(Value::as_array)
+        .or_else(|| root_val.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    for info in &infos {
+        if let Some(arr) = info.get("ids").and_then(Value::as_array) {
+            for item in arr {
+                push_item(&mut out, item, "");
+            }
+        } else {
+            // 1-1 `getStatusMsg` trả phẳng `{tId, seen, deliver}` trực tiếp trên từng phần tử `statusInfos`.
+            push_item(&mut out, info, tid);
+        }
+    }
+    if out.is_empty() {
+        if let Some(by_tid) = root_val.get(tid) {
+            push_item(&mut out, by_tid, tid);
+        } else if root_val.is_object() {
+            push_item(&mut out, &root_val, tid);
+        }
+    }
+    out
+}
+
+/// Nhận diện hội thoại Cloud của tôi / My Documents / Truyền File hệ thống (`send2me_id`,
+/// `displayName == "My Documents" | "Cloud của tôi" | "My Cloud"`, `zaloName == "Truyền File"`,
+/// `username == "t_m7e0gb8n8z"`).
 pub(crate) fn is_my_documents_profile(v: &Value, name: &str, avatar: &str) -> bool {
     let zname = v
         .get("zaloName")
         .or_else(|| v.get("zalo_name"))
         .and_then(Value::as_str)
-        .unwrap_or("");
-    let uname = v.get("username").and_then(Value::as_str).unwrap_or("");
-    name.trim().eq_ignore_ascii_case("My Documents")
-        || zname.trim() == "Truyền File"
+        .unwrap_or("")
+        .trim();
+    let uname = v.get("username").and_then(Value::as_str).unwrap_or("").trim();
+    let n = name.trim();
+    let av = avatar.to_ascii_lowercase();
+    n.eq_ignore_ascii_case("My Documents")
+        || n.eq_ignore_ascii_case("My Cloud")
+        || n.to_lowercase() == "cloud của tôi"
+        || n.to_lowercase() == "truyền file"
+        || zname.eq_ignore_ascii_case("My Documents")
+        || zname.to_lowercase() == "truyền file"
+        || zname.to_lowercase() == "cloud của tôi"
         || uname == "t_m7e0gb8n8z"
-        || avatar.contains("my_documents")
+        || av.contains("my_documents")
+        || av.contains("zds_cic_cloud")
 }
 
 /// `getgi/v2` / `getmg-v2` trả `data.gridInfoMap[grid]`; danh sách thành viên nằm
@@ -7803,8 +8028,9 @@ fn msg_type_num(msg_type: &str) -> i64 {
 /// Bảng ánh xạ đầy đủ các biểu tượng cảm xúc hỗ trợ trên tin nhắn.
 fn reaction_code(emoji: &str) -> (&str, i64) {
     match emoji {
-        // rỗng = gỡ tất cả cảm xúc của mình trên tin (web gửi rIcon ""); rType 0.
-        "" => ("", 0),
+        // rỗng = gỡ tất cả cảm xúc của mình trên tin (chuẩn giao thức: rIcon "", rType -1;
+        // rType 0 là HAHA `:>` nên KHÔNG dùng 0 khi gỡ cảm xúc!).
+        "" => ("", -1),
         "❤" | "️❤" | "❤️" | "/-heart" => ("/-heart", 5),
         "👍" | "/-strong" => ("/-strong", 3),
         "👎" | "/-weak" => ("/-weak", 4),
@@ -7815,7 +8041,8 @@ fn reaction_code(emoji: &str) -> (&str, i64) {
         other if other == concat!(":-", "(", "(") => (":-(( ", 2),
         "😡" | ":-h" => (":-h", 20),
         "😆" | ":>" => (":>", 0),
-        "😘" | ";xx" | ":-*" => (";xx", 8),
+        "😘" | ":-*" => (":-*", 8),
+        ";xx" => (";xx", 29),
         "/-rose" => ("/-rose", 120),
         "/-beer" => ("/-beer", 99),
         "/-ok" => ("/-ok", 68),
@@ -9764,11 +9991,12 @@ mod tests {
         assert_eq!(reaction_code("😂"), (":')", 7));
         assert_eq!(reaction_code("😮"), (":o", 32));
         assert_eq!(reaction_code("lạ"), ("/-heart", 5));
-        assert_eq!(reaction_code(""), ("", 0));
+        assert_eq!(reaction_code(""), ("", -1));
         assert_eq!(reaction_code("/-beer"), ("/-beer", 99));
         assert_eq!(reaction_code("/-rose"), ("/-rose", 120));
         assert_eq!(reaction_code("/-ok"), ("/-ok", 68));
-        assert_eq!(reaction_code(";xx"), (";xx", 8));
+        assert_eq!(reaction_code(":-*"), (":-*", 8));
+        assert_eq!(reaction_code(";xx"), (";xx", 29));
         // num_or_str giữ số khi parse được (khớp shape zca parseInt).
         assert_eq!(num_or_str("123"), json!(123));
         assert_eq!(num_or_str("m1"), json!("m1"));
@@ -11814,6 +12042,52 @@ mod live_debug_tests {
         assert_eq!(prof["status"], "Bio cũ");
         assert_eq!(prof["sdob"], "15/08/1995");
         assert_eq!(prof["phone"], "0912345678");
+    }
+
+    #[test]
+    fn parse_status_msg_entries_handles_nested_group_and_flat_1on1_shapes() {
+        // Nhóm: statusInfos[].ids[]
+        let g = json!({
+            "data": {
+                "statusInfos": [{
+                    "tId": "g1",
+                    "ids": [
+                        {"id": "u1", "seen": "1005", "deliver": "1008"},
+                        {"id": "me1", "seen": "1009", "deliver": "1009"}
+                    ]
+                }]
+            }
+        });
+        assert_eq!(
+            parse_status_msg_entries(&g, "g1", "me1"),
+            vec![("u1".to_string(), 1005, 1008)]
+        );
+
+        // 1-1 phẳng trực tiếp trên statusInfos[] (không có ids[])
+        let flat = json!({
+            "data": "{\"statusInfos\":[{\"tId\":\"dola1\",\"seen\":\"77001\",\"deliver\":\"77002\"}]}"
+        });
+        assert_eq!(
+            parse_status_msg_entries(&flat, "dola1", "me1"),
+            vec![("dola1".to_string(), 77001, 77002)]
+        );
+    }
+
+    #[test]
+    fn parse_display_seen_status_handles_numeric_bool_and_nested_shapes() {
+        assert_eq!(
+            parse_display_seen_status(&json!({"error_code": 0, "data": {"display_seen_status": 0}})),
+            Some(false)
+        );
+        assert_eq!(
+            parse_display_seen_status(&json!({"error_code": 0, "data": {"setting": {"display_seen_status": 1}}})),
+            Some(true)
+        );
+        assert_eq!(
+            parse_display_seen_status(&json!({"data": "{\"display_seen_status\":false}"})),
+            Some(false)
+        );
+        assert_eq!(parse_display_seen_status(&json!({"error_code": 0, "data": {}})), None);
     }
 
     #[test]

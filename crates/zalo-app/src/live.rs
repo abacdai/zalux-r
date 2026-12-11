@@ -510,11 +510,18 @@ async fn open_queues(
     for (cmd, sub, name) in list {
         let req_id = format!("req_{}", *nreq);
         *nreq += 1;
-        // Lần kéo đầu tiên của các hàng đợi offline (510/511, 610/611, 513/516/518...) dùng `lastId: 1`.
+        // Lần kéo đầu tiên của các hàng đợi offline (510/511, 513/516/518...) dùng `lastId: 1`;
+        // riêng hàng đợi cảm xúc lịch sử `610/611` dùng `lastId: null` để lấy
+        // đủ loạt cảm xúc gần nhất rồi phân trang lùi về.
+        let last_id_init = if matches!(cmd, 610 | 611) {
+            Value::Null
+        } else {
+            json!(1)
+        };
         let body = json!({
             "first": true,
             "reqId": req_id,
-            "lastId": 1,
+            "lastId": last_id_init,
             "preIds": [],
         });
         // Phân trang mọi queue tin nhắn/OA (500..=599) lẫn queue reaction cũ (610/611)
@@ -851,18 +858,14 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            let r_type = c.get("rType").and_then(|x| x.as_i64()).unwrap_or(0);
-            if icon.is_empty() && r_type > 0 {
-                icon = match r_type {
-                    5 => "/-heart",
-                    3 => "/-strong",
-                    7 => ":')",
-                    2 => ":-(( ",
-                    32 | 6 => ":o",
-                    1 | 4 => ":-h",
-                    _ => "",
-                }
-                .to_string();
+            let r_type = c
+                .get("rType")
+                .and_then(|x| x.as_i64().or_else(|| x.as_str()?.trim().parse::<i64>().ok()))
+                .unwrap_or(-1);
+            // Chuẩn giao thức: `rType == -1` là gỡ cảm xúc; `rType == 0` là HAHA (`:>`),
+            // `rType == 20` là ANGRY (`:-h`), `rType == 4` là DISLIKE (`/-weak`), `rType == 1` là SAD (`--b`).
+            if icon.is_empty() && r_type >= 0 {
+                icon = r_type_to_icon(r_type).to_string();
             }
             let r_msgs: Vec<(String, String)> = if let Some(arr_m) =
                 c.get("rMsg").and_then(|x| x.as_array()).filter(|a| !a.is_empty())
@@ -1044,6 +1047,117 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 ),
                 m,
             );
+            if msg_type == "chat.reaction" {
+                let c = match m.get("content") {
+                    Some(Value::String(s)) => parse_jsonish(s).unwrap_or(Value::Null),
+                    Some(other) => other.clone(),
+                    None => Value::Null,
+                };
+                let mut icon = c
+                    .get("rIcon")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let r_type = c
+                    .get("rType")
+                    .and_then(|x| x.as_i64().or_else(|| x.as_str()?.trim().parse::<i64>().ok()))
+                    .unwrap_or(-1);
+                if icon.is_empty() && r_type >= 0 {
+                    icon = r_type_to_icon(r_type).to_string();
+                }
+                let r_msgs: Vec<(String, String)> = c
+                    .get("rMsg")
+                    .and_then(|x| x.as_array())
+                    .map(|arr_m| {
+                        arr_m
+                            .iter()
+                            .map(|item| {
+                                (
+                                    id_str(item.get("gMsgID").or_else(|| item.get("msgId"))),
+                                    id_str(item.get("cMsgID").or_else(|| item.get("cliMsgId"))),
+                                )
+                            })
+                            .filter(|(t, ct)| !t.is_empty() || !ct.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !r_msgs.is_empty() {
+                    let from_is_me = is_me(&from);
+                    let r_key = s("msgKey");
+                    let is_grp_r = force_group
+                        || r_key.starts_with("group/")
+                        || (!to.is_empty() && core.is_group(&to));
+                    let r_thread = if is_grp_r {
+                        crate::chat::normalize_group_id(if r_key.is_empty() { &to } else { &r_key })
+                    } else if to.is_empty() || to == "0" {
+                        from.clone()
+                    } else if from_is_me {
+                        to.clone()
+                    } else {
+                        from.clone()
+                    };
+                    let r_uid = if from_is_me {
+                        effective_me_uid.clone()
+                    } else {
+                        from.clone()
+                    };
+                    let r_name = {
+                        let top = s("dName");
+                        if top.is_empty() { id_str(c.get("dName")) } else { top }
+                    };
+                    if !r_name.is_empty() && !r_uid.is_empty() {
+                        core.db.remember_user(&r_uid, &r_name);
+                    }
+                    let remove = r_type == -1 || icon.is_empty();
+                    let base_aid = {
+                        let mid_s = s("msgId");
+                        if !mid_s.is_empty() && mid_s != "0" {
+                            mid_s
+                        } else {
+                            s("actionId")
+                        }
+                    };
+                    for (mi, (target, cli_target)) in r_msgs.into_iter().enumerate() {
+                        let aid = if base_aid.is_empty() || mi == 0 {
+                            base_aid.clone()
+                        } else {
+                            format!("{base_aid}_{mi}")
+                        };
+                        if !aid.is_empty() && !mark_reaction_action_seen(&aid) {
+                            continue;
+                        }
+                        let applied = core.db.apply_reaction_ids_action(
+                            &target,
+                            &cli_target,
+                            &aid,
+                            &icon,
+                            &r_uid,
+                            remove,
+                        );
+                        if !applied && !aid.is_empty() {
+                            continue;
+                        }
+                        let target_mine = core.db.is_self_message(&target, &cli_target);
+                        core.emit(
+                            "chat-event",
+                            json!({
+                                "type": "reaction",
+                                "thread_id": r_thread,
+                                "msg_id": target,
+                                "cli_msg_id": cli_target,
+                                "action_id": aid,
+                                "icon": icon,
+                                "uid": r_uid,
+                                "sender_name": r_name,
+                                "historical": false,
+                                "removed": remove,
+                                "target_mine": target_mine,
+                            }),
+                        );
+                    }
+                }
+                continue;
+            }
             // `chat.delete` = hoạt động xoá: xoá target trong DB local và
             // không lưu/không hiện dòng notice như một bubble. Xử lý trước
             // kiểm tra uid vì id target nằm trong `content`.
@@ -1335,104 +1449,255 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
         }
     }
 
-    // Trạng thái Đã nhận / Đã xem realtime (WS cmd 502 / 522):
-    // - `delivereds[]`: `{msgId, cliMsgId, seen: 0|1, seenUids[], deliveredUids[], groupId?, threadId?, idTo?, uidFrom?, ts?}`
-    // - `groupSeens[]`: `{msgId, cliMsgId, groupId, seenUids[], deliveredUids[], ts?}`
-    // - `seens[]`: `{idTo, groupId?, msgId?, ts?}`
+    // Trạng thái Đã nhận / Đã xem realtime (WS cmd 502 1-1 / cmd 522 nhóm; subCmd=2 là Seen):
+    // - `delivereds[]`, `groupSeens[]`, `seens[]`, `seenMsgs[]`, `seenInfos[]`, hoặc trực tiếp trên `data`
+    //   khi `cmd == 502 | 522` (Zalo 1-1 thường đẩy object thẳng trên `data`, dùng `realMsgId`, hoặc
+    //   trả `idTo = me_uid` & `uidFrom = <partner>` khiến logic cũ bắt nhầm thread là chính mình!).
+    let hdr_cmd = v.get("cmd").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+    let hdr_sub = v.get("subCmd").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+    let ws_debug = std::env::var_os("ZALUX_WS_DEBUG").is_some_and(|v| v == "1");
+    let frame_is_seen = matches!((hdr_cmd, hdr_sub), (502, 2 | 3) | (522, 2 | 3) | (503, _));
+    let frame_is_receipt = matches!(hdr_cmd, 502 | 503 | 522 | 523);
+
+    // Đồng bộ trạng thái đã đọc từ thiết bị khác (`cmd 504 / 524` — `clearUnreads[]`):
+    // khi người dùng đọc hội thoại trên điện thoại, server đẩy `clearUnreads` để PC xoá badge chưa đọc ngay.
+    if let Some(arr) = data.get("clearUnreads").and_then(|x| x.as_array()) {
+        for cu in arr {
+            let tid = [
+                cu.get("groupId"),
+                cu.get("grid"),
+                cu.get("threadId"),
+                cu.get("idTo"),
+            ]
+            .into_iter()
+            .map(id_str)
+            .find(|s| !s.is_empty() && s != "0" && !is_me(s))
+            .unwrap_or_default();
+            if tid.is_empty() {
+                continue;
+            }
+            let last_msg_id = id_str(cu.get("lastMsgId").or_else(|| cu.get("msgId")));
+            core.db.mark_thread_read(&tid);
+            core.emit(
+                "chat-event",
+                json!({
+                    "type": "clear_unread",
+                    "thread_id": tid,
+                    "last_msg_id": last_msg_id,
+                }),
+            );
+        }
+    }
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    for (key, default_seen) in [("delivereds", false), ("groupSeens", true), ("seens", true)] {
-        if let Some(arr) = data.get(key).and_then(|x| x.as_array()) {
-            for d in arr {
-                let is_seen = default_seen
-                    || d.get("seen")
-                        .and_then(|x| x.as_i64().or_else(|| x.as_bool().map(|b| if b { 1 } else { 0 })))
-                        .unwrap_or(0)
-                        != 0
-                    || d.get("seenUids")
-                        .and_then(|x| x.as_array())
-                        .is_some_and(|a| !a.is_empty());
-                let msg_id_num = d
-                    .get("msgId")
-                    .or_else(|| d.get("gMsgId"))
-                    .or_else(|| d.get("lastMsgId"))
-                    .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse::<i64>().ok())))
-                    .unwrap_or(0);
-                let ts = d
-                    .get("ts")
-                    .or_else(|| d.get("actionTs"))
-                    .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse::<i64>().ok())))
-                    .unwrap_or(0);
-                let seen_uids: Vec<String> = d
-                    .get("seenUids")
-                    .and_then(|x| x.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .map(|v| id_str(Some(v)))
-                            .filter(|s| !s.is_empty() && s != "0")
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let deliv_uids: Vec<String> = d
-                    .get("deliveredUids")
-                    .and_then(|x| x.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .map(|v| id_str(Some(v)))
-                            .filter(|s| !s.is_empty() && s != "0")
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let thread = id_str(
-                    d.get("groupId")
-                        .or_else(|| d.get("threadId"))
-                        .or_else(|| d.get("idTo"))
-                        .or_else(|| d.get("uidFrom")),
-                );
-                let thread = if !thread.is_empty() && thread != "0" {
-                    thread
-                } else if let Some(u) = seen_uids.first().or_else(|| deliv_uids.first()) {
-                    u.clone()
-                } else {
-                    String::new()
-                };
-                if thread.is_empty() {
-                    continue;
-                }
-                let stamp = if ts > 0 { ts } else { now_ts };
-                if msg_id_num > 0 {
-                    if !seen_uids.is_empty() || !deliv_uids.is_empty() {
-                        for u in &seen_uids {
-                            core.db.upsert_msg_status(&thread, u, msg_id_num, msg_id_num, stamp);
+
+    let parse_i64_pos = |val: Option<&Value>| -> i64 {
+        val.and_then(|x| {
+            x.as_i64()
+                .or_else(|| x.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .filter(|&n| n > 0)
+        .unwrap_or(0)
+    };
+    let unpack_item = |raw: &Value| -> Vec<Value> {
+        let obj = match raw {
+            Value::String(s) => serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::Null),
+            other => other.clone(),
+        };
+        if let Some(mi) = obj.get("msgInfos") {
+            let parsed_mi = match mi {
+                Value::String(s) => serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::Null),
+                other => other.clone(),
+            };
+            if let Some(arr) = parsed_mi
+                .get("data")
+                .and_then(Value::as_array)
+                .or_else(|| parsed_mi.as_array())
+            {
+                if !arr.is_empty() {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for sub in arr {
+                        let mut merged = obj.clone();
+                        if let (Some(dst), Some(src)) = (merged.as_object_mut(), sub.as_object()) {
+                            for (k, v) in src {
+                                dst.insert(k.clone(), v.clone());
+                            }
                         }
-                        for u in &deliv_uids {
-                            core.db.upsert_msg_status(&thread, u, 0, msg_id_num, stamp);
-                        }
-                    } else if !core.is_group(&thread) {
-                        core.db.upsert_msg_status(
-                            &thread,
-                            &thread,
-                            if is_seen { msg_id_num } else { 0 },
-                            msg_id_num,
-                            stamp,
-                        );
+                        out.push(merged);
                     }
+                    return out;
                 }
-                core.emit(
-                    "chat-event",
-                    json!({
-                        "type": if is_seen { "seen" } else { "delivered" },
-                        "thread_id": thread,
-                        "ts": ts,
-                        "msg_id": msg_id_num,
-                        "seen_uids": seen_uids,
-                        "delivered_uids": deliv_uids,
-                    }),
+            }
+        }
+        if obj.is_object() {
+            vec![obj]
+        } else {
+            Vec::new()
+        }
+    };
+
+    let mut receipt_items: Vec<(Value, bool)> = Vec::new();
+    for (key, key_seen) in [
+        ("delivereds", false),
+        ("groupSeens", true),
+        ("seens", true),
+        ("seenMsgs", true),
+        ("seenInfos", true),
+        ("seen", true),
+    ] {
+        if let Some(arr) = data.get(key).and_then(|x| x.as_array()) {
+            for raw in arr {
+                for item in unpack_item(raw) {
+                    receipt_items.push((item, key_seen || frame_is_seen));
+                }
+            }
+        }
+    }
+    // Nếu `cmd == 502/503/522/523` đẩy trực tiếp object biên nhận trên `data` (không bọc mảng `seens[]`):
+    if receipt_items.is_empty() && frame_is_receipt && data.is_object() {
+        for item in unpack_item(data) {
+            receipt_items.push((item, frame_is_seen));
+        }
+    }
+    if ws_debug && frame_is_receipt {
+        let keys: Vec<&str> = data
+            .as_object()
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        eprintln!(
+            "[live] receipt frame cmd={hdr_cmd} sub={hdr_sub} items={} keys={keys:?}",
+            receipt_items.len()
+        );
+    }
+
+    for (d, default_seen) in receipt_items {
+        let is_seen = default_seen
+            || d.get("seen")
+                .and_then(|x| {
+                    x.as_i64()
+                        .or_else(|| x.as_bool().map(|b| if b { 1 } else { 0 }))
+                        .or_else(|| x.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .unwrap_or(0)
+                != 0
+            || d.get("seenUids")
+                .and_then(|x| x.as_array())
+                .is_some_and(|a| !a.is_empty());
+        // Chọn ID dương đầu tiên — tránh bug cũ `.get("msgId")` dính `"0"` bỏ qua `realMsgId`!
+        let msg_id_num = [
+            "realMsgId",
+            "gMsgId",
+            "msgId",
+            "lastSeenMsgId",
+            "seenMsgId",
+            "lastMsgId",
+            "deliverMsgId",
+        ]
+        .iter()
+        .map(|k| parse_i64_pos(d.get(*k)))
+        .find(|&n| n > 0)
+        .unwrap_or(0);
+        let cli_msg_id = id_str(d.get("cliMsgId").or_else(|| d.get("cMsgId")));
+        let ts = ["ts", "mSTs", "actionTs", "seenTs", "time", "timestamp"]
+            .iter()
+            .map(|k| parse_i64_pos(d.get(*k)))
+            .find(|&n| n > 0)
+            .unwrap_or(0);
+        let seen_uids: Vec<String> = d
+            .get("seenUids")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|v| id_str(Some(v)))
+                    .filter(|s| !s.is_empty() && s != "0" && !is_me(s))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let deliv_uids: Vec<String> = d
+            .get("deliveredUids")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|v| id_str(Some(v)))
+                    .filter(|s| !s.is_empty() && s != "0" && !is_me(s))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Xác định đúng `thread_id`: ưu tiên groupId/grid; với 1-1 TUYỆT ĐỐI bỏ qua `me_uid` / `"0"`
+        // để khi Zalo gửi `{uidFrom: <partner>, idTo: <me_uid>}` không bị bắt nhầm thread là chính mình!
+        let pick_non_me = |keys: &[&str]| -> Option<String> {
+            for k in keys {
+                let s = id_str(d.get(*k));
+                if !s.is_empty() && s != "0" && !is_me(&s) {
+                    return Some(s);
+                }
+            }
+            None
+        };
+        let thread = {
+            let g = id_str(d.get("groupId").or_else(|| d.get("grid")));
+            if !g.is_empty() && g != "0" {
+                g
+            } else if let Some(t) = pick_non_me(&["threadId", "tId", "idTo", "uidFrom", "fromUid", "uid"]) {
+                t
+            } else if let Some(u) = seen_uids.first().or_else(|| deliv_uids.first()) {
+                u.clone()
+            } else {
+                String::new()
+            }
+        };
+        if thread.is_empty() {
+            continue;
+        }
+        let stamp = if ts > 0 { ts } else { now_ts };
+        // Nếu gói 1-1 Seen không gửi kèm `msgId` lẫn `ts` (hoặc chỉ gửi `idTo`/`uidFrom`),
+        // phát `ts = now_ts` để UI cập nhật ngay các tin đã gửi trước thời điểm đối phương đọc.
+        let emit_ts = if ts > 0 {
+            ts
+        } else if msg_id_num == 0 && cli_msg_id.is_empty() {
+            now_ts
+        } else {
+            0
+        };
+        if msg_id_num > 0 {
+            if !seen_uids.is_empty() || !deliv_uids.is_empty() {
+                for u in &seen_uids {
+                    core.db.upsert_msg_status(&thread, u, msg_id_num, msg_id_num, stamp);
+                }
+                for u in &deliv_uids {
+                    core.db.upsert_msg_status(&thread, u, 0, msg_id_num, stamp);
+                }
+            } else if !core.is_group(&thread) {
+                core.db.upsert_msg_status(
+                    &thread,
+                    &thread,
+                    if is_seen { msg_id_num } else { 0 },
+                    msg_id_num,
+                    stamp,
                 );
             }
         }
+        if ws_debug && frame_is_receipt {
+            eprintln!(
+                "[live] receipt item cmd={hdr_cmd} sub={hdr_sub} seen={is_seen} thread={thread} msg_id={msg_id_num} ts={emit_ts} raw={}",
+                d.to_string().chars().take(240).collect::<String>()
+            );
+        }
+        core.emit(
+            "chat-event",
+            json!({
+                "type": if is_seen { "seen" } else { "delivered" },
+                "thread_id": thread,
+                "ts": emit_ts,
+                "msg_id": msg_id_num,
+                "cli_id": cli_msg_id,
+                "seen_uids": seen_uids,
+                "delivered_uids": deliv_uids,
+            }),
+        );
     }
 
     // `{"data":{"actions":[{"act_type":"typing"|"online_status","data":...}]}}`
@@ -1518,6 +1783,65 @@ fn delete_target_thread_from_content(content: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Map chuẩn `rType` số từ máy chủ sang mã `rIcon` hiển thị.
+fn r_type_to_icon(r_type: i64) -> &'static str {
+    match r_type {
+        0 => ":>",
+        1 => "--b",
+        2 => ":-(( ",
+        3 => "/-strong",
+        4 => "/-weak",
+        5 => "/-heart",
+        6 | 32 => ":o",
+        7 => ":')",
+        8 => ":-*",
+        16 => ":((",
+        20 => ":-h",
+        21 => "x-)",
+        22 => "8-)",
+        23 => ";-d",
+        26 => "b-)",
+        29 => ";xx",
+        30 => ":--|",
+        35 => "p-(",
+        36 => ":-bye",
+        38 => "|-)",
+        39 => ":wipe",
+        42 => ":-dig",
+        44 => "&-(",
+        45 => ";-)",
+        46 => ":handclap",
+        47 => ">-|",
+        51 => ";-/",
+        52 => ";-x",
+        53 => ":-o",
+        54 => ";-s",
+        60 => ";-a",
+        61 => ":-<",
+        62 => ":))",
+        63 => "$-)",
+        65 => "/-break",
+        66 => "/-shit",
+        67 => "/-li",
+        68 => "/-ok",
+        69 => "/-v",
+        70 => "/-thanks",
+        71 => "/-punch",
+        72 => "/-share",
+        73 => "_()_",
+        98 => "/-coffee",
+        99 => "/-beer",
+        120 => "/-rose",
+        121 => "/-fade",
+        126 => "/-bd",
+        127 => "/-bome",
+        131 => "/-no",
+        132 => "/-bad",
+        133 => "/-loveu",
+        _ => "",
+    }
 }
 
 /// Lấy giá trị sau `"key":"…"` trong một chuỗi JSON không hoàn chỉnh.
@@ -1824,6 +2148,135 @@ mod tests {
         assert_eq!(s["type"], "seen");
         assert_eq!(s["thread_id"], "friend2");
         assert_eq!(s["ts"], 222);
+    }
+
+    #[test]
+    fn seen_1on1_handles_real_msg_id_idto_is_me_and_cmd_502_sub_2() {
+        let (core, mut rx, _dir) = core_with_events();
+        // Trường hợp 1: Zalo gửi `idTo = me1` (chính mình), `uidFrom = dola_uid`, `msgId = "0"`, `realMsgId = "900123"`.
+        let v1 = json!({
+            "cmd": 502,
+            "subCmd": 2,
+            "data": {
+                "uidFrom": "dola_uid",
+                "idTo": "me1",
+                "msgId": "0",
+                "realMsgId": "900123"
+            }
+        });
+        dispatch_chat(&core, "me1", &v1);
+        let (_, ev1) = rx.try_recv().expect("cmd 502 sub 2 seen");
+        assert_eq!(ev1["type"], "seen");
+        assert_eq!(ev1["thread_id"], "dola_uid");
+        assert_eq!(ev1["msg_id"], 900123);
+        let rows = core.db.list_msg_status("dola_uid");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, 900123);
+
+        // Trường hợp 2: `delivereds[]` dưới `cmd=502, subCmd=2` không có trường `seen` nhưng subCmd=2 đã là Seen.
+        let v2 = json!({
+            "cmd": 502,
+            "subCmd": 2,
+            "data": {
+                "delivereds": [
+                    "{\"idTo\":\"dola_uid\",\"realMsgId\":\"900555\"}"
+                ]
+            }
+        });
+        dispatch_chat(&core, "me1", &v2);
+        let (_, ev2) = rx.try_recv().expect("cmd 502 sub 2 stringified item");
+        assert_eq!(ev2["type"], "seen");
+        assert_eq!(ev2["thread_id"], "dola_uid");
+        assert_eq!(ev2["msg_id"], 900555);
+    }
+
+    #[test]
+    fn reaction_rtype_fallback_handles_haha_zero_angry_20_dislike_4_and_remove_neg1() {
+        assert_eq!(r_type_to_icon(0), ":>");
+        assert_eq!(r_type_to_icon(20), ":-h");
+        assert_eq!(r_type_to_icon(4), "/-weak");
+        assert_eq!(r_type_to_icon(1), "--b");
+        assert_eq!(r_type_to_icon(8), ":-*");
+        assert_eq!(r_type_to_icon(29), ";xx");
+        assert_eq!(r_type_to_icon(-1), "");
+
+        // WS cmd=612 chỉ gửi rType=0 (HAHA) không kèm rIcon → PHẢI giải thành ":>" và removed=false!
+        let (core, mut rx, _dir) = core_with_events();
+        let v = json!({
+            "cmd": 612,
+            "subCmd": 0,
+            "data": {
+                "reacts": [{
+                    "msgId": "act_haha_1",
+                    "uidFrom": "friend1",
+                    "idTo": "0",
+                    "content": "{\"rMsg\":[{\"gMsgID\":\"7001\",\"cMsgID\":\"c1\"}],\"rIcon\":\"\",\"rType\":0,\"source\":6}"
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &v);
+        let (_, ev) = rx.try_recv().expect("reaction event");
+        assert_eq!(ev["type"], "reaction");
+        assert_eq!(ev["icon"], ":>");
+        assert_eq!(ev["removed"], false);
+    }
+
+    #[test]
+    fn cmd_504_clear_unreads_emits_clear_unread_event() {
+        let (core, mut rx, _dir) = core_with_events();
+        let v = json!({
+            "cmd": 504,
+            "subCmd": 0,
+            "data": {
+                "clearUnreads": [
+                    {"idTo": "friend9", "lastMsgId": "88001"}
+                ]
+            }
+        });
+        dispatch_chat(&core, "me1", &v);
+        let (_, ev) = rx.try_recv().expect("clear_unread");
+        assert_eq!(ev["type"], "clear_unread");
+        assert_eq!(ev["thread_id"], "friend9");
+        assert_eq!(ev["last_msg_id"], "88001");
+    }
+
+    #[test]
+    fn chat_reaction_in_message_stream_applies_reaction_instead_of_caching_bubble() {
+        let (core, mut rx, _dir) = core_with_events();
+        assert!(core.db.cache_message(
+            "friend1",
+            "me",
+            "Tôi",
+            "Tin gốc",
+            1_000,
+            Some("75001"),
+            Some("c75001"),
+            "webchat",
+            ""
+        ));
+        let v = json!({
+            "cmd": 501,
+            "subCmd": 0,
+            "data": {
+                "msgs": [{
+                    "msgId": "act_stream_1",
+                    "uidFrom": "friend1",
+                    "idTo": "0",
+                    "msgType": "chat.reaction",
+                    "content": "{\"rMsg\":[{\"gMsgID\":\"75001\",\"cMsgID\":\"c75001\"}],\"rIcon\":\"/-heart\",\"rType\":5,\"source\":6}",
+                    "ts": "2000"
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &v);
+        let (_, ev) = rx.try_recv().expect("reaction from chat.reaction stream");
+        assert_eq!(ev["type"], "reaction");
+        assert_eq!(ev["thread_id"], "friend1");
+        assert_eq!(ev["msg_id"], "75001");
+        assert_eq!(ev["icon"], "/-heart");
+        let hist = core.db.history("friend1", None, None, 10).unwrap();
+        assert_eq!(hist.len(), 1, "chat.reaction không được tạo thành bong bóng tin nhắn rác");
+        assert_eq!(hist[0]["reactions"]["/-heart"], json!(["friend1"]));
     }
 
     #[test]

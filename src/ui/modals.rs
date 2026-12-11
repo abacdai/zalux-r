@@ -555,7 +555,7 @@ impl GlobalModalsView {
                 .threads
                 .iter()
                 .filter(|t| t.id != tid && !t.oa)
-                .filter(|t| q.is_empty() || t.name.to_lowercase().contains(&q))
+                .filter(|t| crate::ui::sidebar::thread_matches_search_query(t, &q, false))
                 .cloned()
                 .collect();
             (first, targets)

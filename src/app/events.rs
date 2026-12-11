@@ -1611,13 +1611,38 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 });
             }
         }
+        "clear_unread" => {
+            store.update(cx, |s, cx| {
+                let mut changed = false;
+                for th in s.threads.iter_mut() {
+                    if th.id == tid && th.unread > 0 {
+                        th.unread = 0;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let total = s.unread_total();
+                    crate::system::tray::set_unread(total);
+                    cx.notify();
+                }
+            });
+        }
         "delivered" | "seen" => {
+            // Luôn xoá RAM cache tin nhắn của thread để khi người dùng mở lại hội thoại đó
+            // trạng thái 1 tick / 2 tick Đã xem đọc từ SQLite không bị lệch do cache cũ.
+            api::invalidate_thread_msg_cache(&tid);
             if !active {
                 return;
             }
             let ts = payload.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
             let msg_id_wm = payload.get("msg_id").and_then(|x| x.as_i64()).unwrap_or(0);
-            if ts <= 0 && msg_id_wm <= 0 {
+            let cli_id_wm = payload
+                .get("cli_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if ts <= 0 && msg_id_wm <= 0 && cli_id_wm.is_empty() {
                 return;
             }
             let is_seen = kind == "seen";
@@ -1632,8 +1657,9 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                             .trim()
                             .parse::<i64>()
                             .is_ok_and(|id| id > 0 && id <= msg_id_wm);
+                    let by_cli = !cli_id_wm.is_empty() && m.cli_id == cli_id_wm;
                     let by_ts = ts > 0 && m.ts <= ts;
-                    if (by_id || by_ts) && (!m.delivered || (is_seen && !m.seen)) {
+                    if (by_id || by_cli || by_ts) && (!m.delivered || (is_seen && !m.seen)) {
                         m.delivered = true;
                         if is_seen {
                             m.seen = true;
@@ -1646,6 +1672,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     changed = true;
                 }
                 if changed {
+                    s.bump_messages_rev();
                     cx.notify();
                 }
             });
@@ -1737,7 +1764,9 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     false
                 };
                 if is_own_echo {
+                    s.bump_messages_rev();
                     api::update_thread_msg_cache(&tid, &s.messages);
+                    cx.notify();
                     return (true, true);
                 }
                 let active_id = s.active.clone();
