@@ -1749,7 +1749,9 @@ pub fn message_from_row(v: &Value) -> Message {
                 Some(v @ Value::Object(_)) => v.clone(),
                 _ => Value::Null,
             };
+            // Ưu tiên bản M4A trong params; fallback lần lượt sang href / voiceUrl / url.
             let v_url = [
+                str_of(&params, "m4a"),
                 str_of(&c, "href"),
                 str_of(&c, "voiceUrl"),
                 str_of(&c, "url"),
@@ -1758,7 +1760,8 @@ pub fn message_from_row(v: &Value) -> Message {
                 str_of(&params, "url"),
             ]
             .into_iter()
-            .find(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .find(|s| !s.is_empty())
             .unwrap_or_default();
             let raw_dur = num_of(&c, "duration")
                 .max(num_of(&c, "length"))
@@ -9370,5 +9373,38 @@ mod tests {
             assert!(map.len() <= LAST_ONLINE_CACHE_CAP);
         }
         assert!(map.contains_key(&format!("u_{}", LAST_ONLINE_CACHE_CAP + 199)));
+    }
+
+    #[test]
+    fn voice_attachment_uses_m4a_params_with_href_fallback() {
+        for kind in ["chat.voice", "chat.voice.msg"] {
+            for params in [
+                json!({"m4a": " https://v/clip.m4a "}),
+                json!(r#"{"m4a":" https://v/clip.m4a "}"#),
+            ] {
+                let m = message_from_row(&json!({
+                    "msg_type": kind,
+                    "content": json!({
+                        "href": "https://v/clip.amr",
+                        "params": params,
+                    }).to_string(),
+                }));
+                let att = m.attachment.unwrap();
+                assert_eq!(att.href, "https://v/clip.m4a");
+                assert_eq!(att.url, att.href);
+            }
+            for params in [Value::Null, json!("invalid json"), json!({"m4a": "  "})] {
+                let m = message_from_row(&json!({
+                    "msg_type": kind,
+                    "content": json!({
+                        "href": "https://v/clip.aac",
+                        "params": params,
+                    }).to_string(),
+                }));
+                let att = m.attachment.unwrap();
+                assert_eq!(att.href, "https://v/clip.aac");
+                assert_eq!(att.url, att.href);
+            }
+        }
     }
 }

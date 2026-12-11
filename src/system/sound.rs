@@ -458,8 +458,9 @@ static PREVIEW_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::
     std::sync::OnceLock::new();
 static PREVIEW_TMP_WAV: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
     std::sync::OnceLock::new();
-#[cfg(target_os = "windows")]
 static PREVIEW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static PREVIEW_ACTIVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "windows")]
 static MCI_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static RING_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -551,8 +552,8 @@ mod win_audio {
         gen: u64,
         gen_cell: &'static AtomicU64,
         cleanup_after: bool,
-    ) {
-        let _ = std::thread::Builder::new()
+    ) -> bool {
+        std::thread::Builder::new()
             .name("zalux-win-preview".into())
             .spawn(move || {
                 let ok = play_blocking_until(&file, || gen_cell.load(Ordering::SeqCst) == gen);
@@ -566,7 +567,14 @@ mod win_audio {
                 if cleanup_after {
                     let _ = std::fs::remove_file(&file);
                 }
-            });
+                let _ = super::PREVIEW_ACTIVE_GEN.compare_exchange(
+                    gen,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            })
+            .is_ok()
     }
 
     pub fn run_ringtone_loop(file: std::path::PathBuf, active: &'static AtomicBool) {
@@ -611,26 +619,71 @@ fn spawn_player(file: &Path) -> Option<std::process::Child> {
 
 /// Dừng bản nghe thử đang phát (nếu có).
 pub fn stop_preview() {
+    PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(target_os = "windows")]
     {
-        PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PREVIEW_ACTIVE_GEN.store(0, std::sync::atomic::Ordering::SeqCst);
     }
-    if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+    if let Ok(mut g) = PREVIEW_CHILD
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
         if let Some(mut c) = g.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
     }
-    if let Ok(mut g) = PREVIEW_TMP_WAV.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+    if let Ok(mut g) = PREVIEW_TMP_WAV
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
         if let Some(tmp) = g.take() {
             let _ = fs::remove_file(tmp);
         }
     }
 }
 
+pub fn preview_generation() -> u64 {
+    PREVIEW_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Trạng thái tiến trình phát hiện tại (không chờ tiến trình kết thúc).
+pub fn preview_is_playing() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        PREVIEW_ACTIVE_GEN.load(std::sync::atomic::Ordering::SeqCst) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Ok(mut child) = PREVIEW_CHILD
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+        else {
+            return false;
+        };
+        if child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        {
+            return true;
+        }
+        child.take();
+        drop(child);
+        if let Ok(mut g) = PREVIEW_TMP_WAV
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+        {
+            if let Some(tmp) = g.take() {
+                let _ = fs::remove_file(tmp);
+            }
+        }
+        false
+    }
+}
+
 /// Phát file âm thanh / tin nhắn thoại (nên gọi trên luồng nền vì có thể giải mã AAC/M4A qua `ffmpeg`).
-/// Trả về `Err` nếu không thể giải mã hoặc không có trình phát hợp lệ thay vì im lặng.
-pub fn play_preview_checked(file: &Path) -> Result<(), String> {
+/// Trả về `Ok(playback_gen)` khi tiến trình phát đã chạy, hoặc `Err` nếu không giải mã / không có trình phát hợp lệ.
+pub fn play_preview_checked(file: &Path) -> Result<u64, String> {
     stop_preview();
     #[cfg(target_os = "windows")]
     {
@@ -640,20 +693,44 @@ pub fn play_preview_checked(file: &Path) -> Result<(), String> {
             (transcode_audio_to_temp_wav(file)?, true)
         };
         let gen = PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        win_audio::play_preview_async(target, gen, &PREVIEW_GEN, cleanup);
-        return Ok(());
+        PREVIEW_ACTIVE_GEN.store(gen, std::sync::atomic::Ordering::SeqCst);
+        let started = win_audio::play_preview_async(target.clone(), gen, &PREVIEW_GEN, cleanup);
+        if !started {
+            PREVIEW_ACTIVE_GEN.store(0, std::sync::atomic::Ordering::SeqCst);
+            if cleanup {
+                let _ = fs::remove_file(&target);
+            }
+            return Err("Không mở được trình phát âm thanh trên hệ thống".into());
+        }
+        return Ok(gen);
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let store_child = |mut child: std::process::Child, wav: Option<PathBuf>| -> Result<u64, String> {
+            let gen = PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if let Some(tmp) = wav {
+                if let Ok(mut g) = PREVIEW_TMP_WAV
+                    .get_or_init(|| std::sync::Mutex::new(None))
+                    .lock()
+                {
+                    *g = Some(tmp);
+                }
+            }
+            if let Ok(mut g) = PREVIEW_CHILD
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+            {
+                *g = Some(child);
+                return Ok(gen);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("Không lưu được trạng thái trình phát âm thanh".into())
+        };
         if is_compressed_voice_audio(file) {
             if let Some(player) = choose_voice_player(which) {
                 if let Some(child) = spawn_player_with_name(player, file) {
-                    if let Ok(mut g) =
-                        PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock()
-                    {
-                        *g = Some(child);
-                    }
-                    return Ok(());
+                    return store_child(child, None);
                 }
             }
             // Không có ffplay/mpv/afplay/cvlc → giải mã sang WAV PCM qua ffmpeg rồi phát bằng pw-play/paplay/aplay.
@@ -664,38 +741,23 @@ pub fn play_preview_checked(file: &Path) -> Result<(), String> {
                     "Không tìm thấy trình phát âm thanh (ffplay, mpv, pw-play hoặc paplay)".into(),
                 );
             };
-            if let Ok(mut g) = PREVIEW_TMP_WAV.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-                *g = Some(wav);
-            }
-            if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-                *g = Some(child);
-            }
-            return Ok(());
+            return store_child(child, Some(wav));
         }
         if let Some(child) = spawn_player(file) {
-            if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-                *g = Some(child);
-            }
-            return Ok(());
+            return store_child(child, None);
         }
         let wav = transcode_audio_to_temp_wav(file)?;
         let Some(child) = spawn_player(&wav) else {
             let _ = fs::remove_file(&wav);
             return Err("Không tìm thấy trình phát âm thanh trên hệ thống".into());
         };
-        if let Ok(mut g) = PREVIEW_TMP_WAV.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-            *g = Some(wav);
-        }
-        if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-            *g = Some(child);
-        }
-        Ok(())
+        store_child(child, Some(wav))
     }
 }
 
 /// Nghe thử âm thanh trong Zalux Studio (tự ngắt bản đang phát trước đó).
-pub fn play_preview(file: &Path) {
-    let _ = play_preview_checked(file);
+pub fn play_preview(file: &Path) -> bool {
+    play_preview_checked(file).is_ok()
 }
 
 /// Tìm file nhạc chuông đang chọn (hoặc ringtone-marimba mặc định / placeholder).
@@ -1013,6 +1075,21 @@ mod tests {
         prepare(&dir);
         assert_eq!(fs::read(dir.join(PLACEHOLDER_FILE)).unwrap(), b"custom");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_stops_when_player_exits() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        *PREVIEW_CHILD
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = Some(child);
+        assert!(!preview_is_playing());
     }
 
     #[test]
